@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import pino from 'pino';
 import { REDACT_CONFIG, genReqId, httpLogger } from '../src/logger.js';
+import { resolveLogFormat } from '../src/config.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -90,4 +91,12 @@ test('an invalid request id is replaced and the replacement is echoed back', () 
   const id = httpLogger.genReqId(req, res);
   assert.match(id, UUID_RE);
   assert.equal(res.headers['X-Request-Id'], id);
+});
+
+test('resolveLogFormat defaults to json in production-like env and pretty in local dev, while explicit LOG_FORMAT wins', () => {
+  assert.equal(resolveLogFormat({}), 'pretty');
+  assert.equal(resolveLogFormat({ NODE_ENV: 'production' }), 'json');
+  assert.equal(resolveLogFormat({ RAILWAY_ENVIRONMENT: 'production' }), 'json');
+  assert.equal(resolveLogFormat({ NODE_ENV: 'production', LOG_FORMAT: 'pretty' }), 'pretty');
+  assert.equal(resolveLogFormat({ LOG_FORMAT: 'json' }), 'json');
 });
