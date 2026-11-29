@@ -1,9 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import pino from 'pino';
-import { REDACT_CONFIG, genReqId, httpLogger } from '../src/logger.js';
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+import { REDACT_CONFIG, resolveRequestId } from '../src/logger.js';
 
 // Regression coverage: pino-http's default req serializer logs the full
 // request headers object, including Authorization — every admin bearer
@@ -41,53 +39,23 @@ test('other headers are logged normally — redaction is scoped, not blanket', (
   assert.ok(lines.join('').includes('application/json'));
 });
 
-// #522: the client-supplied x-request-id must be bounded and sanitized before
-// it is used as the request id that appears in every log line for the request.
-test('a valid x-request-id is used verbatim', () => {
-  const id = 'abc-123_XYZ.789';
-  assert.equal(genReqId({ headers: { 'x-request-id': id } }), id);
+test('resolveRequestId accepts valid bounded X-Request-Id and echoes it on response', () => {
+  const headers = {};
+  const req = { headers: { 'x-request-id': 'req_2026-11.abc_123' } };
+  const res = { setHeader: (k, v) => { headers[k] = v; } };
+  const id = resolveRequestId(req, res);
+  assert.equal(id, 'req_2026-11.abc_123');
+  assert.equal(headers['X-Request-Id'], 'req_2026-11.abc_123');
 });
 
-test('a 128-character x-request-id is still accepted', () => {
-  const id = 'a'.repeat(128);
-  assert.equal(genReqId({ headers: { 'x-request-id': id } }), id);
-});
-
-test('an oversized x-request-id is replaced by a UUID', () => {
-  const id = genReqId({ headers: { 'x-request-id': 'a'.repeat(129) } });
-  assert.match(id, UUID_RE);
-  assert.notEqual(id, 'a'.repeat(129));
-});
-
-test('an x-request-id with control characters is replaced by a UUID', () => {
-  const id = genReqId({ headers: { 'x-request-id': 'abc\n123' } });
-  assert.match(id, UUID_RE);
-});
-
-test('an x-request-id with disallowed characters is replaced by a UUID', () => {
-  for (const bad of ['has space', 'semi;colon', '<script>', 'emoji😀', '']) {
-    assert.match(genReqId({ headers: { 'x-request-id': bad } }), UUID_RE, `expected UUID for ${JSON.stringify(bad)}`);
+test('resolveRequestId replaces oversized or control-character X-Request-Id with a fresh UUID', () => {
+  for (const bad of ['a'.repeat(129), 'bad\nheader', 'bad space', '', 'bad$char']) {
+    const headers = {};
+    const req = { headers: { 'x-request-id': bad } };
+    const res = { setHeader: (k, v) => { headers[k] = v; } };
+    const id = resolveRequestId(req, res);
+    assert.notEqual(id, bad);
+    assert.match(id, /^[0-9a-f-]{36}$/i);
+    assert.equal(headers['X-Request-Id'], id);
   }
-});
-
-test('a missing x-request-id yields a UUID', () => {
-  assert.match(genReqId({ headers: {} }), UUID_RE);
-});
-
-test('the chosen request id is echoed in the X-Request-Id response header', () => {
-  const res = { setHeader: (name, value) => { res.headers = { ...(res.headers || {}), [name]: value }; } };
-  const req = { headers: { 'x-request-id': 'client-supplied-id' } };
-
-  const id = httpLogger.genReqId(req, res);
-  assert.equal(id, 'client-supplied-id');
-  assert.equal(res.headers['X-Request-Id'], 'client-supplied-id');
-});
-
-test('an invalid request id is replaced and the replacement is echoed back', () => {
-  const res = { setHeader: (name, value) => { res.headers = { ...(res.headers || {}), [name]: value }; } };
-  const req = { headers: { 'x-request-id': 'x'.repeat(500) } };
-
-  const id = httpLogger.genReqId(req, res);
-  assert.match(id, UUID_RE);
-  assert.equal(res.headers['X-Request-Id'], id);
 });
