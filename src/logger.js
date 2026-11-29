@@ -94,6 +94,7 @@ export const logger = pino({
 // newlines that could forge log lines) is replaced by a generated UUID so
 // every log line for the request stays bounded and correlatable.
 export const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+const VALID_REQUEST_ID_RE = REQUEST_ID_PATTERN;
 
 /**
  * Returns the incoming X-Request-Id when it's a valid, log-safe token,
@@ -101,8 +102,18 @@ export const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
  * unit-tested directly.
  */
 export function sanitizeRequestId(incoming) {
-  if (typeof incoming === 'string' && REQUEST_ID_PATTERN.test(incoming)) return incoming;
+  const candidate = Array.isArray(incoming) ? incoming[0] : incoming;
+  if (typeof candidate === 'string' && REQUEST_ID_PATTERN.test(candidate)) return candidate;
   return randomUUID();
+}
+
+export function resolveRequestId(req, res) {
+  const raw = req?.headers?.['x-request-id'];
+  const id = sanitizeRequestId(raw);
+  if (res && typeof res.setHeader === 'function') {
+    res.setHeader('X-Request-Id', id);
+  }
+  return id;
 }
 
 /** Express middleware: assigns (or reuses, from X-Request-Id) a request id,
@@ -112,11 +123,7 @@ export function sanitizeRequestId(incoming) {
  * echoed back on the response as X-Request-Id so clients can correlate. */
 export const httpLogger = pinoHttp({
   logger,
-  genReqId: (req, res) => {
-    const id = sanitizeRequestId(req.headers['x-request-id']);
-    if (res && typeof res.setHeader === 'function') res.setHeader('X-Request-Id', id);
-    return id;
-  },
+  genReqId: (req, res) => resolveRequestId(req, res),
   customLogLevel: (req, res, err) => {
     if (err || res.statusCode >= 500) return 'error';
     if (res.statusCode >= 400) return 'warn';
