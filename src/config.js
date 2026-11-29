@@ -15,6 +15,21 @@ function num(value, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+/**
+ * Parse an env var as a BigInt, accepting only non-negative integers
+ * (`/^\d+$/`). Unset/empty falls back; anything else throws an Error naming
+ * the variable, so a malformed value fails at startup with a clear message
+ * instead of a bare `SyntaxError` from `BigInt()`.
+ */
+export function bigIntEnv(name, fallback = 0n) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`${name} must be a non-negative integer, got ${JSON.stringify(raw)}`);
+  }
+  return BigInt(raw);
+}
+
 function parseAdminCredentials(raw) {
   // ADMIN_CREDENTIALS is a comma-separated list of `role:hash` pairs, where
   // `hash` is apiKeyAuth.js's hashApiKey() output for the operator's secret.
@@ -240,6 +255,11 @@ export const config = Object.freeze({
 
   contractId: process.env.ORACLE_CONTRACT_ID || '',
   platformSecret: process.env.PLATFORM_SECRET || '',
+  // Public address of the platform account. Deliberately independent of
+  // platformSecret: read-only/canary deployments (no PLATFORM_SECRET) still
+  // need a valid G-address to build simulation transactions for
+  // simulateRead() (#509). Empty means "unset" — callers fall back to a
+  // constant dummy account.
   platformAddress: process.env.PLATFORM_ADDRESS || '',
   // Multi-signer settlement pool (#466/#161/#164): a comma-separated list of
   // additional admin-authorized secret keys. When set, admin-signed calls
@@ -487,7 +507,7 @@ export const config = Object.freeze({
     // zero, then misbehave for free" gap found pressure-testing the netting
     // engine. Past Owed earnings are never touched by this; it only gates
     // future dispatch eligibility. 0 (default) preserves today's behavior.
-    minStakeStroops: BigInt(process.env.WORKER_MIN_STAKE_STROOPS || '0'),
+    minStakeStroops: bigIntEnv('WORKER_MIN_STAKE_STROOPS', 0n),
   }),
 
   // Every one of these endpoints either costs the platform a real network
@@ -647,6 +667,11 @@ export const config = Object.freeze({
     // hashed like API keys. Without a key they're stored as-is, which is the
     // same trust level as the store itself.
     secretEncryptionKey: process.env.WEBHOOK_SECRET_ENCRYPTION_KEY || '',
+    // Immediately-prior encryption key, used only for decryption during a
+    // key rotation: secrets sealed with it still open, and are re-sealed
+    // with secretEncryptionKey on their next write. Empty = no rotation in
+    // progress.
+    previousSecretEncryptionKey: process.env.WEBHOOK_SECRET_ENCRYPTION_KEY_PREVIOUS || '',
   }),
 
   // Referral-based worker onboarding (see referrals.js). A worker mints one
