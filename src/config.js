@@ -2,6 +2,11 @@ import 'dotenv/config';
 import { randomBytes } from 'node:crypto';
 import { productionSignals } from './securityPosture.js';
 
+export function resolveLogFormat(env = process.env) {
+  if (env.LOG_FORMAT) return env.LOG_FORMAT;
+  return productionSignals(env).length > 0 ? 'json' : 'pretty';
+}
+
 /**
  * Central runtime configuration.
  *
@@ -14,21 +19,6 @@ import { productionSignals } from './securityPosture.js';
 function num(value, fallback) {
   const n = Number(value);
   return Number.isFinite(n) ? n : fallback;
-}
-
-/**
- * Parse an env var as a BigInt, accepting only non-negative integers
- * (`/^\d+$/`). Unset/empty falls back; anything else throws an Error naming
- * the variable, so a malformed value fails at startup with a clear message
- * instead of a bare `SyntaxError` from `BigInt()`.
- */
-export function bigIntEnv(name, fallback = 0n) {
-  const raw = process.env[name];
-  if (raw === undefined || raw === '') return fallback;
-  if (!/^\d+$/.test(raw)) {
-    throw new Error(`${name} must be a non-negative integer, got ${JSON.stringify(raw)}`);
-  }
-  return BigInt(raw);
 }
 
 function parseAdminCredentials(raw) {
@@ -219,19 +209,6 @@ function trustProxy() {
   return Number.isInteger(n) && n > 0 ? n : false;
 }
 
-// True when this process looks like a real deployment: NODE_ENV=production
-// or any of securityPosture.js's production signals (e.g. a platform secret
-// or contract id being configured). Used to pick production-safe defaults
-// such as JSON logging.
-function isProductionLike() {
-  if (process.env.NODE_ENV === 'production') return true;
-  try {
-    return productionSignals(process.env).length > 0;
-  } catch {
-    return false;
-  }
-}
-
 export const config = Object.freeze({
   port: num(process.env.PORT, 4000),
   // Serve the built frontend (app/dist) from this process (#94). false when
@@ -245,9 +222,6 @@ export const config = Object.freeze({
   // Full ordered list of configured RPC endpoints (primary first).
   sorobanRpcUrls: Object.freeze(sorobanRpcUrls),
   networkPassphrase: process.env.NETWORK_PASSPHRASE || 'Test SDF Network ; September 2015',
-  // Fee (in stroops) for admin-signed contract calls and read simulations
-  // (#563). Default 1000000 = 0.1 XLM; raise it during network fee spikes.
-  adminTxFeeStroops: String(Math.max(100, Math.trunc(num(process.env.ADMIN_TX_FEE_STROOPS, 1_000_000)))),
 
   // Which deployment this process is (#150): 'demo' (disposable) or
   // 'sandbox' (long-lived developer sandbox). Surfaced so /health and the
@@ -272,11 +246,6 @@ export const config = Object.freeze({
 
   contractId: process.env.ORACLE_CONTRACT_ID || '',
   platformSecret: process.env.PLATFORM_SECRET || '',
-  // Public address of the platform account. Deliberately independent of
-  // platformSecret: read-only/canary deployments (no PLATFORM_SECRET) still
-  // need a valid G-address to build simulation transactions for
-  // simulateRead() (#509). Empty means "unset" — callers fall back to a
-  // constant dummy account.
   platformAddress: process.env.PLATFORM_ADDRESS || '',
   // Multi-signer settlement pool (#466/#161/#164): a comma-separated list of
   // additional admin-authorized secret keys. When set, admin-signed calls
@@ -363,12 +332,6 @@ export const config = Object.freeze({
     // 1 USD = 1 USDC face value, at USDC's 7-decimal stroop convention.
     usdToStroops: 10_000_000n,
     minTopupUsd: num(process.env.MIN_TOPUP_USD, 10),
-    // Pending-reservation sweep (billing.js, #472): credits back fiat
-    // reservations a crash left unsettled. A reservation is only touched once
-    // it is older than reservationMinAgeMs, far longer than a live
-    // askMetered() call takes, so the sweep never races a request in flight.
-    reservationSweepIntervalMs: num(process.env.BILLING_RESERVATION_SWEEP_INTERVAL_MS, 5 * 60 * 1000),
-    reservationMinAgeMs: num(process.env.BILLING_RESERVATION_MIN_AGE_MS, 15 * 60 * 1000),
   }),
 
   // Auto-withdraw (autoWithdraw.js): a worker opts in to having their full
@@ -456,11 +419,7 @@ export const config = Object.freeze({
 
   // 'json' for real deployments (log aggregators parse JSON lines
   // directly); anything else pretty-prints for local dev readability.
-  // Defaults to 'json' in production-like environments (NODE_ENV=production
-  // or any productionSignals()) so a deployment that forgets LOG_FORMAT
-  // still emits parseable logs; 'pretty' everywhere else. An explicit
-  // LOG_FORMAT always wins.
-  logFormat: process.env.LOG_FORMAT || (isProductionLike() ? 'json' : 'pretty'),
+  logFormat: resolveLogFormat(process.env),
   logLevel: process.env.LOG_LEVEL || 'info',
 
   // Prometheus scrape endpoint (metrics.js) and the probes behind its gauges
@@ -534,7 +493,7 @@ export const config = Object.freeze({
     // zero, then misbehave for free" gap found pressure-testing the netting
     // engine. Past Owed earnings are never touched by this; it only gates
     // future dispatch eligibility. 0 (default) preserves today's behavior.
-    minStakeStroops: bigIntEnv('WORKER_MIN_STAKE_STROOPS', 0n),
+    minStakeStroops: BigInt(process.env.WORKER_MIN_STAKE_STROOPS || '0'),
   }),
 
   // Every one of these endpoints either costs the platform a real network
@@ -591,18 +550,11 @@ export const config = Object.freeze({
   // alert, same fail-closed-if-unconfigured pattern as vapid above. Payloads
   // carry a Slack-compatible `text` field, so a Slack incoming webhook or any
   // generic JSON receiver works unchanged. The treasury monitor only runs
-  // when ALERT_TREASURY_MIN_USDC and/or ALERT_TREASURY_MIN_XLM is set: USDC
-  // covers settlement payouts, XLM covers the fixed fee every admin call and
-  // sponsored fee-bump pays, so both can independently halt settlement.
-  // alertCooldownMs throttles repeated alerts sharing one key (e.g. a burst
-  // of failed refund() calls during an RPC outage) to one per key per window,
-  // with the suppressed count folded into the next alert.
+  // when ALERT_TREASURY_MIN_USDC is also set.
   alerting: Object.freeze({
     webhookUrl: process.env.ALERT_WEBHOOK_URL || '',
     treasuryMinUsdc: num(process.env.ALERT_TREASURY_MIN_USDC, null),
-    treasuryMinXlm: num(process.env.ALERT_TREASURY_MIN_XLM, null),
     treasuryIntervalMs: num(process.env.ALERT_TREASURY_INTERVAL_MS, 5 * 60 * 1000),
-    alertCooldownMs: num(process.env.ALERT_COOLDOWN_MS, 5 * 60 * 1000),
   }),
 
   push: Object.freeze({
@@ -694,11 +646,6 @@ export const config = Object.freeze({
     // hashed like API keys. Without a key they're stored as-is, which is the
     // same trust level as the store itself.
     secretEncryptionKey: process.env.WEBHOOK_SECRET_ENCRYPTION_KEY || '',
-    // Immediately-prior encryption key, used only for decryption during a
-    // key rotation: secrets sealed with it still open, and are re-sealed
-    // with secretEncryptionKey on their next write. Empty = no rotation in
-    // progress.
-    previousSecretEncryptionKey: process.env.WEBHOOK_SECRET_ENCRYPTION_KEY_PREVIOUS || '',
   }),
 
   // Referral-based worker onboarding (see referrals.js). A worker mints one
