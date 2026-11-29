@@ -132,6 +132,20 @@ class MemoryStore {
     return next;
   }
 
+  /** Sets or replaces the TTL on an existing key. Used by billing.js's
+   * recordUsage() to expire per-day usage counters (#516) without changing
+   * incrBy()'s durable-by-default semantics for money-like balances. */
+  async expire(key, ttlMs) {
+    const entry = this.map.get(key);
+    if (!entry) return false;
+    if (entry.expiresAt && entry.expiresAt < Date.now()) {
+      this.map.delete(key);
+      return false;
+    }
+    entry.expiresAt = Date.now() + ttlMs;
+    return true;
+  }
+
   /** Atomic conditional decrement — the credit-reservation primitive: only
    * succeeds if the balance can afford `amount`, so two concurrent
    * reservations against the same account can never both succeed against
@@ -172,6 +186,34 @@ class MemoryStore {
       result[field] = value.count;
     }
     return result;
+  }
+
+  /** Atomic list prepend + truncate — the audit-log append primitive (#520).
+   * Same run-to-completion-safe discipline as incr(): no `await` between the
+   * read and the write, so concurrent appends can't lose an entry the way a
+   * get()-then-set() read-modify-write of one big array could. `maxLen`
+   * bounds the list, dropping the oldest entries past the cap. */
+  async listPush(key, value, maxLen) {
+    const entry = this.map.get(key);
+    const now = Date.now();
+    const alive = Boolean(entry && (!entry.expiresAt || entry.expiresAt >= now));
+    const list = alive ? entry.value : [];
+    list.unshift(value);
+    if (maxLen && list.length > maxLen) list.length = maxLen;
+    this.map.set(key, { value: list, expiresAt: alive ? entry.expiresAt : null });
+    return list.length;
+  }
+
+  /** Inclusive index range, matching Redis LRANGE semantics (negative
+   * indices count from the end). */
+  async listRange(key, start = 0, end = -1) {
+    const entry = this.map.get(key);
+    if (!entry) return [];
+    if (entry.expiresAt && entry.expiresAt < Date.now()) {
+      this.map.delete(key);
+      return [];
+    }
+    return entry.value.slice(start, end === -1 ? undefined : end + 1);
   }
 }
 
@@ -243,6 +285,12 @@ export class RedisStore {
     return this.client.incrby(key, delta);
   }
 
+  // Sets/replaces the TTL on an existing key — see MemoryStore.expire().
+  async expire(key, ttlMs) {
+    const result = await this.client.pexpire(key, ttlMs);
+    return result === 1;
+  }
+
   // Atomic conditional decrement via a Lua script so the read-compare-write
   // can't interleave with a concurrent reservation on the same account.
   async decrIfAtLeast(key, amount) {
@@ -270,6 +318,29 @@ export class RedisStore {
       result[field] = JSON.parse(value).count;
     }
     return result;
+  }
+
+  // Atomic list prepend + truncate via a Lua script so the LPUSH and LTRIM
+  // can't interleave with a concurrent append (#520) — a plain LPUSH
+  // followed by a separate LTRIM round-trip would still be safe for
+  // correctness of entries, but the script keeps the cap enforced atomically
+  // with the push.
+  async listPush(key, value, maxLen) {
+    const raw = JSON.stringify(value);
+    if (!maxLen) {
+      return this.client.lpush(key, raw);
+    }
+    const script = `
+      redis.call('LPUSH', KEYS[1], ARGV[1])
+      redis.call('LTRIM', KEYS[1], 0, tonumber(ARGV[2]) - 1)
+      return redis.call('LLEN', KEYS[1])
+    `;
+    return this.client.eval(script, 1, key, raw, maxLen);
+  }
+
+  async listRange(key, start = 0, end = -1) {
+    const raw = await this.client.lrange(key, start, end);
+    return raw.map((value) => JSON.parse(value));
   }
 }
 
