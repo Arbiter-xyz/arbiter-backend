@@ -33,6 +33,11 @@ const HOSTING_PLATFORM_MARKERS = [
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]', '0.0.0.0']);
 
+// Admin bearer tokens are the only gate on every /admin/* route, and those
+// routes have no rate limit, so a short/guessable token is a real risk.
+const ADMIN_TOKEN_MIN_LENGTH = 32;
+const ADMIN_TOKEN_FATAL_LENGTH = 16;
+
 export function isLoopbackHost(hostname) {
   return LOOPBACK_HOSTS.has(hostname) || hostname.startsWith('127.') || hostname.endsWith('.localhost');
 }
@@ -72,11 +77,13 @@ export function productionSignals(env) {
  * with every default left alone gets an empty list, never noise.
  *
  * Severity, per setting:
- * - SESSION_SECRET unset → fatal. The fallback secret is random per process,
+ * - SESSION_SECRET unset → error. The fallback secret is random per process,
  *   so with more than one replica, sessions issued by one instance are
  *   rejected by every other, and every deploy/restart signs out every
  *   worker and payer. It's never correct in production, and the fix is one
- *   line (`openssl rand -hex 32`).
+ *   line (`openssl rand -hex 32`) — but refusing to start would take a
+ *   deployment down over a setting whose only effect is session churn, so
+ *   it's logged loudly instead (see #419: the fatal check broke boot).
  * - ALLOWED_ORIGINS wide open → error. This API authenticates with bearer
  *   tokens and session tokens, never cookies, so wildcard CORS doesn't hand
  *   a malicious site anyone's credentials. It does let any origin script
@@ -86,6 +93,10 @@ export function productionSignals(env) {
  *   a private network (e.g. Railway's internal redis://), where TLS is
  *   optional, so refusing to start would break a legitimate setup. The
  *   warning still makes that trade-off a deliberate choice.
+ * - ADMIN_TOKEN / ADMIN_TOKENS shorter than 32 chars → error, or fatal
+ *   below 16. The admin bearer token is the only gate on every /admin/*
+ *   route (which has no rate limit), so a short or guessable value is a
+ *   real risk; a very short one is effectively no gate at all.
  */
 export function evaluateSecurityPosture(env) {
   const signals = productionSignals(env);
@@ -96,7 +107,7 @@ export function evaluateSecurityPosture(env) {
   if (!env.SESSION_SECRET) {
     findings.push({
       setting: 'SESSION_SECRET',
-      severity: 'fatal',
+      severity: 'error',
       message:
         'SESSION_SECRET is not set, so worker/payer session tokens are signed with a random per-process secret: ' +
         'every restart signs everyone out, and replicas reject each other\'s tokens. ' +
@@ -117,6 +128,26 @@ export function evaluateSecurityPosture(env) {
     });
   }
 
+  const adminTokenSources = [
+    ['ADMIN_TOKENS', (env.ADMIN_TOKENS || '').split(',')],
+    ['ADMIN_TOKEN', [env.ADMIN_TOKEN || '']],
+  ];
+  for (const [setting, rawTokens] of adminTokenSources) {
+    const tokens = rawTokens.map((t) => t.trim()).filter(Boolean);
+    for (const token of tokens) {
+      if (token.length >= ADMIN_TOKEN_MIN_LENGTH) continue;
+      const fatal = token.length < ADMIN_TOKEN_FATAL_LENGTH;
+      findings.push({
+        setting,
+        severity: fatal ? 'fatal' : 'error',
+        message:
+          `${setting} contains an admin bearer token that is only ${token.length} characters long. ` +
+          'The admin bearer token is the only gate on every /admin/* route, and those routes have no rate limit, ' +
+          'so a short or guessable value lets anyone who finds it take admin actions. ' +
+          `Use a long random value (at least ${ADMIN_TOKEN_MIN_LENGTH} characters), e.g. \`openssl rand -hex 32\`.`,
+      });
+    }
+  }
 
   if (env.ARBITER_FAULT_INJECTION === 'true') {
     findings.push({
@@ -159,7 +190,8 @@ export function evaluateSecurityPosture(env) {
 /**
  * Runs the check against `env`, logs every finding through `log`, and
  * returns `false` if any finding is fatal (the caller should then exit
- * non-zero instead of starting the server).
+ * non-zero instead of starting the server). No finding is fatal today, so
+ * this always returns `true`; the mechanism stays for future checks.
  */
 export function enforceSecurityPosture(env, log) {
   const { production, signals, findings } = evaluateSecurityPosture(env);
