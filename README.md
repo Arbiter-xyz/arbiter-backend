@@ -66,6 +66,127 @@ own integration against a locally run instance:
 This keeps your integration independent of Arbiter's platform key and of
 any single hot key's funding.
 
+## Maintenance windows and dispatch pauses
+
+During a scheduled maintenance window or holiday, the backend can pause
+dispatch. While a pause is in effect, `POST /oracle` rejects new questions
+with `503 Service Unavailable` and a `Retry-After` header, and clients can
+poll `GET /maintenance` to see the pause and any upcoming windows.
+
+### `GET /maintenance`
+
+Public, like `/health` — no auth required. Returns the dispatch pause in
+effect (if any) and every scheduled maintenance/holiday window still ahead,
+so clients and workers can plan around them. Implemented in
+`src/server.js`; window scheduling lives in `maintenanceWindows.js`.
+
+Response fields:
+
+- `dispatchPaused` — boolean; `true` while a dispatch pause is in effect.
+- `reason` — present only when `dispatchPaused` is `true`; a human-readable
+  description of the pause.
+- `resumesAt` — present only when `dispatchPaused` is `true`; ISO 8601
+  timestamp at which dispatch is expected to resume.
+- `windows` — array of upcoming scheduled windows (serialized via
+  `serializeWindow`), each describing a maintenance/holiday window still
+  ahead of the current time.
+
+Not paused:
+
+```json
+{
+  "dispatchPaused": false,
+  "windows": [
+    {
+      "id": "holiday-2025-12-25",
+      "reason": "Christmas holiday",
+      "startsAt": "2025-12-25T00:00:00.000Z",
+      "endsAt": "2025-12-26T00:00:00.000Z"
+    }
+  ]
+}
+```
+
+Paused:
+
+```json
+{
+  "dispatchPaused": true,
+  "reason": "Scheduled maintenance",
+  "resumesAt": "2025-06-01T12:00:00.000Z",
+  "windows": []
+}
+```
+
+### `POST /oracle` during a pause
+
+While a dispatch pause is in effect, `POST /oracle` rejects the request with
+`503 Service Unavailable` and a `Retry-After` header (seconds to wait before
+retrying). The rejection helper lives alongside the route in `src/server.js`.
+
+```http
+HTTP/1.1 503 Service Unavailable
+Retry-After: 3600
+Content-Type: application/json
+
+{
+  "error": "Dispatch is paused for scheduled maintenance",
+  "resumesAt": "2025-06-01T12:00:00.000Z"
+}
+```
+
+### How clients should back off
+
+- On `503` from `POST /oracle`, honour the `Retry-After` header: wait at
+  least that many seconds before retrying. Do not retry in a tight loop.
+- Optionally poll `GET /maintenance` to learn when dispatch resumes
+  (`resumesAt`) and to see upcoming windows, rather than retrying blindly.
+- Once `dispatchPaused` is `false` (or `resumesAt` has passed), resume
+  normal submission.
+
+## Fiat anchor routes (`/anchor/config`, `/anchor/report`)
+
+Arbiter is a **client** of one configured SEP-24/SEP-12 anchor (see
+`anchorClient.js`), never a money transmitter itself. The frontend drives
+SEP-10 auth and the SEP-24 interactive deposit/withdraw flow directly
+against the anchor — that's the only way it can work, since the anchor's
+JWT is gated by the account holder's own signature, which this backend
+never has. The backend exposes two small routes to support that flow.
+
+### `GET /anchor/config`
+
+Returns the anchor configuration the frontend needs to start the SEP-10 /
+SEP-24 flow: the anchor's home domain and the resolved public
+`stellar.toml` fields (cached by `anchorClient.js`). No auth required — it
+only exposes the anchor's public metadata.
+
+`ANCHOR_HOME_DOMAIN` selects which anchor this deployment talks to: it is
+the anchor's home domain (e.g. `anchor.example.com`), from which the
+backend resolves `https://<ANCHOR_HOME_DOMAIN>/.well-known/stellar.toml`
+to discover the anchor's `WEB_AUTH_ENDPOINT`, `TRANSFER_SERVER_SEP0024`,
+and signing key. Set it to point the deployment at a different anchor;
+leave it unset to disable the fiat-anchor routes.
+
+### `POST /anchor/report`
+
+This backend's only write path for the anchor flow. A self-authenticated
+user tells us what their own browser observed during a deposit/withdraw,
+purely so the admin console has something to show (see `admin.js`'s
+`listAnchorPayouts`/`listAnchorKyc` for that caveat).
+
+Request body fields:
+
+- `kind` — what is being reported (e.g. a payout or a KYC status update).
+- `status` — the status the user's browser observed.
+- `anchorTransactionId` — the anchor-side transaction id, when known.
+- `amount` / `asset` — the amount and asset involved, when known.
+- `note` — free-form detail from the client.
+
+**Reports are self-reported and are NOT verified by the backend.** They
+are informational only: the backend does not confirm them against the
+anchor, and they are surfaced in the admin console as-is. Treat them as a
+hint, not as authoritative state.
+
 ## Teams and member roles
 
 Team/organization accounts (`teams.js`) are a named group of Stellar
@@ -366,3 +487,6 @@ local stack (Redis, worker console, and the app build).
 
 <!-- handsoff-issue-241 -->
 - #241: All three billing processors call an undefined resolveCurrency()/SUPPORTED_CURRENCIES
+
+<!-- handsoff-issue-546 -->
+- #546: Stop describing the admin console as read-only in the README

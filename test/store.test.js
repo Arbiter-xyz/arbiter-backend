@@ -164,6 +164,56 @@ test('decrIfAtLeast treats a never-written key as a zero balance', async () => {
   assert.equal(await store.decrIfAtLeast(uniqueKey('credit'), 1), false);
 });
 
+test('lpush/lrange/ltrim keep newest-first order and cap the list', async () => {
+  const key = uniqueKey('list');
+  assert.equal(await store.lpush(key, 'a'), 1);
+  assert.equal(await store.lpush(key, 'b'), 2);
+  assert.equal(await store.lpush(key, 'c'), 3);
+  assert.deepEqual(await store.lrange(key, 0, -1), ['c', 'b', 'a']);
+  await store.ltrim(key, 0, 1);
+  assert.deepEqual(await store.lrange(key, 0, -1), ['c', 'b']);
+});
+
+test('lrange on a never-written key returns an empty array', async () => {
+  assert.deepEqual(await store.lrange(uniqueKey('list'), 0, -1), []);
+});
+
+test('RedisStore.lpush/lrange/ltrim keep newest-first order and cap the list', async () => {
+  const redisStore = new RedisStore(new FakeRedisClient());
+  const key = uniqueKey('list');
+  assert.equal(await redisStore.lpush(key, 'a'), 1);
+  assert.equal(await redisStore.lpush(key, 'b'), 2);
+  assert.equal(await redisStore.lpush(key, 'c'), 3);
+  assert.deepEqual(await redisStore.lrange(key, 0, -1), ['c', 'b', 'a']);
+  await redisStore.ltrim(key, 0, 1);
+  assert.deepEqual(await redisStore.lrange(key, 0, -1), ['c', 'b']);
+});
+
+test('RedisStore.lrange on a never-written key returns an empty array', async () => {
+  const redisStore = new RedisStore(new FakeRedisClient());
+  assert.deepEqual(await redisStore.lrange(uniqueKey('list'), 0, -1), []);
+});
+
+test('appendAuditLog: 50 concurrent appends produce 50 entries, newest first', async () => {
+  const { appendAuditLog, listAuditLog } = await import('../src/auditLog.js');
+  const actor = uniqueKey('actor');
+  const entries = await Promise.all(
+    Array.from({ length: 50 }, (_, i) =>
+      appendAuditLog({ action: 'test.action', actor, metadata: { i } })
+    )
+  );
+  assert.equal(entries.length, 50);
+  assert.equal(new Set(entries.map((e) => e.id)).size, 50, 'every append gets a unique id');
+
+  const listed = await listAuditLog();
+  const mine = listed.filter((e) => e.actor === actor);
+  assert.equal(mine.length, 50, 'no concurrent append may be lost');
+  // Newest first: the last append must appear before the first append.
+  const firstIdx = listed.findIndex((e) => e.id === entries[0].id);
+  const lastIdx = listed.findIndex((e) => e.id === entries[49].id);
+  assert.ok(lastIdx < firstIdx, 'listAuditLog must return newest entries first');
+});
+
 // ---------------------------------------------------------------------------
 // Multi-process Redis-backed concurrency proof (issue #1).
 //
