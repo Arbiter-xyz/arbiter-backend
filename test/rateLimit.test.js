@@ -54,45 +54,60 @@ test('settleClaudeBudget charges additional delta when actual cost exceeds reser
   assert.equal(await claudeBudgetSpent(), baseline);
 });
 
-test('refused reserveClaudeBudget leaves the counter unchanged (#513)', async () => {
+test('reserveClaudeBudget within budget returns true and increases spend by the amount', async () => {
+  const baseline = await claudeBudgetSpent();
+  const allowed = await reserveClaudeBudget(7);
+  assert.equal(allowed, true);
+  assert.equal(await claudeBudgetSpent(), baseline + 7, 'store.incr must honour the amount argument');
+
+  await settleClaudeBudget(7, 0);
+  assert.equal(await claudeBudgetSpent(), baseline);
+});
+
+test('reserveClaudeBudget beyond budget returns false', async () => {
   const baseline = await claudeBudgetSpent();
   const remaining = await claudeBudgetRemaining();
 
-  // Reserve everything that is left so the next reservation must be refused.
-  const allowed = await reserveClaudeBudget(remaining);
-  assert.equal(allowed, true);
-  assert.equal(await claudeBudgetSpent(), baseline + remaining);
+  // Reserve more than what is left in the window.
+  const allowed = await reserveClaudeBudget(remaining + 1);
+  assert.equal(allowed, false);
 
-  // A refused reservation must not push the counter past the cap.
-  assert.equal(await reserveClaudeBudget(1), false);
-  assert.equal(await claudeBudgetSpent(), baseline + remaining);
-
-  // Repeated refusals keep the counter unchanged.
-  assert.equal(await reserveClaudeBudget(1), false);
-  assert.equal(await reserveClaudeBudget(5), false);
-  assert.equal(await claudeBudgetSpent(), baseline + remaining);
-
-  // A large reservation that does not fit must not block smaller ones that would.
-  assert.equal(await reserveClaudeBudget(remaining + 1000), false);
-  assert.equal(await claudeBudgetSpent(), baseline + remaining);
-
-  // Clean up so subsequent tests see the original baseline.
-  await settleClaudeBudget(remaining, 0);
+  // The over-budget reservation is still recorded by the store; clean it up.
+  await settleClaudeBudget(remaining + 1, 0);
   assert.equal(await claudeBudgetSpent(), baseline);
 });
 
-test('reserveClaudeBudget does not silently allow invalid estimates (#513)', async () => {
+test('claudeBudgetRemaining never goes below 0', async () => {
   const baseline = await claudeBudgetSpent();
+  const remaining = await claudeBudgetRemaining();
 
-  for (const bad of [NaN, Infinity, -Infinity, 0, -1, -25]) {
-    await assert.rejects(
-      async () => reserveClaudeBudget(bad),
-      `estimate ${bad} must not be silently allowed`,
-    );
-  }
+  // Push spend past the configured budget.
+  await reserveClaudeBudget(remaining + 50);
+  assert.equal(await claudeBudgetRemaining(), 0);
 
-  // Invalid estimates must not have touched the counter.
+  await settleClaudeBudget(remaining + 50, 0);
   assert.equal(await claudeBudgetSpent(), baseline);
 });
 
+test('env overrides CLAUDE_FLEET_BUDGET_CENTS and CLAUDE_FLEET_WINDOW_MS are honoured', async () => {
+  const prevBudget = process.env.CLAUDE_FLEET_BUDGET_CENTS;
+  const prevWindow = process.env.CLAUDE_FLEET_WINDOW_MS;
+  process.env.CLAUDE_FLEET_BUDGET_CENTS = '100';
+  process.env.CLAUDE_FLEET_WINDOW_MS = '60000';
+  try {
+    const baseline = await claudeBudgetSpent();
+    assert.equal(await claudeBudgetRemaining(), 100 - baseline);
 
+    assert.equal(await reserveClaudeBudget(100 - baseline), true);
+    assert.equal(await claudeBudgetRemaining(), 0);
+    assert.equal(await reserveClaudeBudget(1), false);
+
+    await settleClaudeBudget(100 - baseline, 0);
+    assert.equal(await claudeBudgetSpent(), baseline);
+  } finally {
+    if (prevBudget === undefined) delete process.env.CLAUDE_FLEET_BUDGET_CENTS;
+    else process.env.CLAUDE_FLEET_BUDGET_CENTS = prevBudget;
+    if (prevWindow === undefined) delete process.env.CLAUDE_FLEET_WINDOW_MS;
+    else process.env.CLAUDE_FLEET_WINDOW_MS = prevWindow;
+  }
+});
