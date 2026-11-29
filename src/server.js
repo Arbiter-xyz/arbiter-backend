@@ -27,6 +27,7 @@ import {
   feeBumpWithdrawBalance,
 } from './sponsor.js';
 import { getStashedQuestion, nextQuestionId } from './pendingQuestions.js';
+import { StrKey } from '@stellar/stellar-sdk';
 import { getOwedOnChain, getStakeOnChain, getLatestLedgerSequence, isInsufficientBalanceError } from './stellarClient.js';
 import { askMetered, getMeteredBalance, depositInstructions } from './metered.js';
 import { getLeaderboard } from './leaderboard.js';
