@@ -195,22 +195,17 @@ export async function getTreasury() {
 
   const platform = await loadUsdcBalances(config.platformAddress);
   let fiatPool = null;
+  let fiatPoolError = null;
   if (config.billing.fiatPoolAddress) {
     try {
-      const balances = await loadUsdcBalances(config.billing.fiatPoolAddress);
+      const poolBalances = await loadUsdcBalances(config.billing.fiatPoolAddress);
       fiatPool = {
         address: config.billing.fiatPoolAddress,
-        xlmBalance: balances.xlmBalance,
-        usdcBalance: balances.usdcBalance,
+        xlmBalance: poolBalances.xlmBalance,
+        usdcBalance: poolBalances.usdcBalance,
       };
     } catch (err) {
-      // Surface the failure instead of silently dropping the fiat-pool
-      // balance: alerting.js needs to distinguish "unreadable" from
-      // "not configured" so it can warn and raise an alert.
-      fiatPool = {
-        address: config.billing.fiatPoolAddress,
-        error: err?.message ?? String(err),
-      };
+      fiatPoolError = err?.message || String(err);
     }
   }
 
@@ -220,6 +215,7 @@ export async function getTreasury() {
     xlmBalance: platform.xlmBalance,
     usdcBalance: platform.usdcBalance,
     fiatPool,
+    ...(fiatPoolError ? { fiatPoolError } : {}),
   };
 }
 
