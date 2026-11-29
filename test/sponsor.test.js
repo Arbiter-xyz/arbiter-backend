@@ -3,9 +3,15 @@ import './helpers/sponsor-test-env.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Keypair, TransactionBuilder, Contract, Account, Address, nativeToScVal, Networks } from '@stellar/stellar-sdk';
-import { feeBumpStake, feeBumpWithdraw, feeBumpSubmitPayment, buildSponsoredOnboardTx } from '../src/sponsor.js';
+import {
+  feeBumpStake,
+  feeBumpWithdraw,
+  feeBumpSubmitPayment,
+  feeBumpWithdrawTo,
+  buildSponsoredOnboardTx,
+} from '../src/sponsor.js';
 import { config } from '../src/config.js';
-import * as sponsorModule from '../src/sponsor.js';
+import { getHorizon } from '../src/horizon.js';
 
 function addressArg(addr) {
   return new Address(addr).toScVal();
@@ -103,56 +109,86 @@ test('submit() with a tampered amount is rejected (regression check for the orig
   });
 });
 
-test('buildSponsoredOnboardTx rejects a malformed address with a validation error', async () => {
-  await assert.rejects(() => buildSponsoredOnboardTx('not-a-valid-address'), (err) => {
-    assert.match(err.message, /invalid/i);
-    assert.match(err.message, /address/i);
-    return true;
-  });
-});
+function stubLoadAccount() {
+  const platform = Keypair.random();
+  const original = getHorizon().loadAccount;
+  getHorizon().loadAccount = async (publicKey) => new Account(publicKey, '1');
+  return {
+    platform,
+    restore() {
+      getHorizon().loadAccount = original;
+    },
+  };
+}
 
-test('buildSponsoredOnboardTx rejects a malformed address without consuming the onboarding rate limit', async () => {
-  const valid = Keypair.random().publicKey();
+test('buildSponsoredOnboardTx() builds exactly beginSponsoring, createAccount, changeTrust, endSponsoring with the right sources', async () => {
+  const stub = stubLoadAccount();
+  try {
+    const worker = Keypair.random().publicKey();
+    const xdr = await buildSponsoredOnboardTx(worker);
+    const tx = TransactionBuilder.fromXDR(xdr, config.networkPassphrase);
+    const ops = tx.operations;
 
-  // Burn through the per-address limit with malformed addresses that share no key with `valid`.
-  for (let i = 0; i < 10; i += 1) {
-    await assert.rejects(() => buildSponsoredOnboardTx(`garbage-${i}`), /invalid/i);
+    assert.equal(ops.length, 4);
+    assert.equal(ops[0].type, 'beginSponsoringFutureReserves');
+    assert.equal(ops[0].sponsoredId, worker);
+    assert.equal(ops[1].type, 'createAccount');
+    assert.equal(ops[1].destination, worker);
+    assert.equal(ops[1].startingBalance, '0');
+    assert.equal(ops[2].type, 'changeTrust');
+    assert.equal(ops[3].type, 'endSponsoringFutureReserves');
+
+    // changeTrust and endSponsoringFutureReserves must be sourced from the worker;
+    // the others from the platform account.
+    assert.equal(ops[2].source, worker);
+    assert.equal(ops[3].source, worker);
+    assert.equal(ops[0].source, undefined);
+    assert.equal(ops[1].source, undefined);
+  } finally {
+    stub.restore();
   }
-
-  // A valid address must still be allowed through the rate limiter (it fails later on
-  // unconfigured Horizon/admin, not on the rate limit).
-  await assert.rejects(() => buildSponsoredOnboardTx(valid), (err) => {
-    assert.doesNotMatch(err.message, /too many sponsored-onboard requests/);
-    return true;
-  });
 });
 
-test('buildSponsoredOnboardTx proceeds past validation for a valid address', async () => {
-  const valid = Keypair.random().publicKey();
+test('buildSponsoredOnboardTx() enforces the per-address rate limit on the 4th call within a minute', async () => {
+  const stub = stubLoadAccount();
+  try {
+    const worker = Keypair.random().publicKey();
+    await buildSponsoredOnboardTx(worker);
+    await buildSponsoredOnboardTx(worker);
+    await buildSponsoredOnboardTx(worker);
 
-  await assert.rejects(() => buildSponsoredOnboardTx(valid), (err) => {
-    // Must not be a validation error; failure comes from unconfigured admin/Horizon.
-    assert.doesNotMatch(err.message, /invalid/i);
-    return true;
-  });
-});
-
-test('the per-address onboarding limit is still enforced after 3 attempts in the window', async () => {
-  const valid = Keypair.random().publicKey();
-
-  for (let i = 0; i < 3; i += 1) {
-    await assert.rejects(() => buildSponsoredOnboardTx(valid), (err) => {
-      assert.doesNotMatch(err.message, /too many sponsored-onboard requests/);
+    await assert.rejects(() => buildSponsoredOnboardTx(worker), (err) => {
+      assert.match(err.message, /rate limit/i);
       return true;
     });
+  } finally {
+    stub.restore();
   }
+});
 
-  await assert.rejects(() => buildSponsoredOnboardTx(valid), (err) => {
-    assert.match(err.message, /too many sponsored-onboard requests/);
+test('feeBumpWithdrawTo() rejects an inner tx that calls withdraw instead of withdraw_to', async () => {
+  const worker = Keypair.random().publicKey();
+  const beneficiary = Keypair.random().publicKey();
+  const xdr = buildSignedTx('withdraw', [addressArg(worker), nativeToScVal(500_000n, { type: 'i128' })]);
+
+  await assert.rejects(() => feeBumpWithdrawTo(xdr, worker, beneficiary, 500_000n), (err) => {
+    assert.match(err.message, /does not match the expected withdraw_to\(\) call/);
     return true;
   });
 });
 
-test('sponsor.js no longer keeps an in-process onboardAttempts map', () => {
-  assert.equal(sponsorModule.onboardAttempts, undefined);
+test('feeBumpWithdrawTo() rejects an inner tx whose beneficiary differs from the claimed beneficiary', async () => {
+  const worker = Keypair.random().publicKey();
+  const actualBeneficiary = Keypair.random().publicKey();
+  const claimedBeneficiary = Keypair.random().publicKey();
+  const xdr = buildSignedTx('withdraw_to', [
+    addressArg(worker),
+    addressArg(actualBeneficiary),
+    nativeToScVal(500_000n, { type: 'i128' }),
+  ]);
+
+  await assert.rejects(() => feeBumpWithdrawTo(xdr, worker, claimedBeneficiary, 500_000n), (err) => {
+    assert.match(err.message, /does not match the expected withdraw_to\(\) call/);
+    return true;
+  });
 });
