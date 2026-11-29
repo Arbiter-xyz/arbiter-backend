@@ -63,6 +63,44 @@ own integration against a locally run instance:
 This keeps your integration independent of Arbiter's platform key and of
 any single hot key's funding.
 
+## Rate limits
+
+Every rate-limited route draws from one of a fixed set of buckets defined
+in [`src/config.js`](src/config.js) (`config.rateLimits`) and enforced by
+the `rateLimited(bucket, keyFn)` middleware in
+[`src/server.js`](src/server.js). Each bucket has a `max` (requests per
+window) and a `windowMs` (window length in milliseconds), both overridable
+via the env vars below. Defaults:
+
+| Route | Bucket | Default max | Default window | Env vars |
+| --- | --- | --- | --- | --- |
+| `POST /oracle` | `oracle` | 20 | 60s | `ORACLE_RATE_LIMIT_MAX`, `ORACLE_RATE_LIMIT_WINDOW_MS` |
+| `POST /oracle/sandbox` | `sandbox` | 30 | 60s | `SANDBOX_RATE_LIMIT_MAX`, `SANDBOX_RATE_LIMIT_WINDOW_MS` |
+| `POST /oracle/:jobId/answer` | `answer` | 60 | 60s | `ANSWER_RATE_LIMIT_MAX`, `ANSWER_RATE_LIMIT_WINDOW_MS` |
+| `POST /sponsor` | `sponsor` | 10 | 60s | `SPONSOR_RATE_LIMIT_MAX`, `SPONSOR_RATE_LIMIT_WINDOW_MS` |
+| `POST /push/subscribe` | `push` | 30 | 60s | `PUSH_RATE_LIMIT_MAX`, `PUSH_RATE_LIMIT_WINDOW_MS` |
+| `POST /billing/*` | `billing` | 20 | 60s | `BILLING_RATE_LIMIT_MAX`, `BILLING_RATE_LIMIT_WINDOW_MS` |
+| `POST /webhooks/*` | `webhooks` | 60 | 60s | `WEBHOOKS_RATE_LIMIT_MAX`, `WEBHOOKS_RATE_LIMIT_WINDOW_MS` |
+| `POST /payers/:address/referral` | `referrals` | 20 | 60s | `REFERRALS_RATE_LIMIT_MAX`, `REFERRALS_RATE_LIMIT_WINDOW_MS` |
+| `GET /events` (SSE) | `sse` (connection limit) | 5 | — | `SSE_MAX_CONNECTIONS` |
+
+Limits are keyed **per client IP** (`req.ip`). The IP the server sees
+depends on `TRUST_PROXY`: leave it unset when the backend is directly
+exposed, or set it to the number of proxy hops (or a trusted CIDR list)
+when running behind a load balancer/reverse proxy so `req.ip` reflects the
+real client rather than the proxy. Misconfiguring `TRUST_PROXY` either
+collapses all clients into one bucket (proxy IP) or lets clients spoof
+`X-Forwarded-For`.
+
+When a bucket is exhausted the middleware responds with HTTP `429` and a
+JSON body naming the bucket:
+
+```json
+{ "error": "rate limit exceeded for oracle, try again shortly" }
+```
+
+Retry after the bucket's window elapses; there is no `Retry-After` header.
+
 ## Teams and member roles
 
 Team/organization accounts (`teams.js`) are a named group of Stellar
