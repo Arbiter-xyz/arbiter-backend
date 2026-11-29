@@ -242,4 +242,8 @@ backend is the only thing serving the app.
   `POST /oracle` makes numeric answers ("42", "$42.00", "about 42") within
   tolerance count as agreein
 
-/* … truncated 2191 chars — edit only what you need near the top … */
+<!-- handsoff-issue-241 -->
+- #241: All three billing processors call an undefined resolveCurrency()/SUPPORTED_CURRENCIES
+
+<!-- handsoff-issue-546 -->
+- #546: Stop describing the admin console as read-only in the README
