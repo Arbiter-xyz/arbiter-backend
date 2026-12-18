@@ -1,0 +1,14 @@
+node_modules
+.env*
+!.env.example
+sdk/
+mcp-server/
+docs/
+test/
+.git
+.gitignore
+Dockerfile
+.dockerignore
+npm-debug.log*
+*.log
+coverage/
