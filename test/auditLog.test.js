@@ -1,10 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { appendAuditLog, listAuditLog } from '../src/auditLog.js';
+import { appendAuditLog, listAuditLog, AUDIT_LOG_KEY } from '../src/auditLog.js';
 import { store } from '../src/store.js';
 
-const AUDIT_LOG_KEY = 'audit:log';
 const MAX_TRACKED_ENTRIES = 5000;
 
 async function resetAuditLog() {
