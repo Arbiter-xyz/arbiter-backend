@@ -135,3 +135,31 @@ export async function claudeBudgetRemaining() {
   const remaining = budgetCents() - (await claudeBudgetSpent());
   return remaining > 0 ? remaining : 0;
 }
+
+/**
+ * Run `fn` over `items` with at most `limit` in-flight promises at a time.
+ *
+ * Used to bound fan-out store reads (e.g. the team/payer question history
+ * routes) so a single request can never issue thousands of concurrent GETs.
+ * Results are returned in input order; the first rejection aborts the batch.
+ */
+export async function mapWithConcurrency(items, limit, fn) {
+  const list = Array.from(items ?? []);
+  const max = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 1;
+  const results = new Array(list.length);
+  let next = 0;
+
+  async function worker() {
+    while (true) {
+      const index = next++;
+      if (index >= list.length) return;
+      results[index] = await fn(list[index], index);
+    }
+  }
+
+  const workers = [];
+  const count = Math.min(max, list.length);
+  for (let i = 0; i < count; i++) workers.push(worker());
+  await Promise.all(workers);
+  return results;
+}

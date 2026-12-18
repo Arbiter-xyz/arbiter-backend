@@ -229,6 +229,42 @@ function rateLimited(bucket, keyFn) {
 }
 const byIp = (req) => req.ip;
 
+/** Bounded-concurrency map: runs at most `limit` tasks at once, preserving
+ * input order in the result. Used for fan-outs that would otherwise issue
+ * one store read per item in parallel (see GET /teams/:teamId/questions). */
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+/** Parses ?limit (default 50, max 200) and ?before (createdAt cursor) for
+ * the paginated question-history routes. */
+function parseHistoryPage(query) {
+  const rawLimit = Number(query.limit);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 200) : 50;
+  const rawBefore = Number(query.before);
+  const before = Number.isFinite(rawBefore) && rawBefore > 0 ? rawBefore : null;
+  return { limit, before };
+}
+
+/** Sorts merged questions newest-first, applies the `before` cursor and
+ * `limit`, and returns the page plus the cursor for the next page. */
+function paginateQuestions(questions, { limit, before }) {
+  const sorted = [...questions].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  const filtered = before === null ? sorted : sorted.filter((q) => (q.createdAt || 0) < before);
+  const page = filtered.slice(0, limit);
+  const nextBefore = filtered.length > limit ? (page[page.length - 1]?.createdAt ?? null) : null;
+  return { page, nextBefore };
+}
+
 /** Once SIGTERM starts a drain, new questions go elsewhere (the client
  * retries against whichever instance is live) while this one finishes the
  * fulfillments it already owns. */
@@ -530,7 +566,7 @@ app.post('/oracle', refuseWhileDraining, rateLimited('oracle', byIp), async (req
 // does.
 // ---------------------------------------------------------------------
 
-mountSessionRoutes(app, '/payers', rateLimited('push', byIp));
+mountSessionRoutes(app, '/payers', rateLimited('session', byIp));
 
 app.get('/payers/:address/balance', async (req, res) => {
   if (requiresAuth(req.params.address) && (await verifySession(req.query.token)) !== req.params.address) {
@@ -603,7 +639,16 @@ app.get('/oracle/:jobId/provenance/verify', async (req, res) => {
         payout = { txHash, ok: false, checks: [{ name: 'on-chain transaction retrievable', ok: false, detail: 'RPC endpoint no longer has this transaction' }] };
       }
     } catch (err) {
-      payout = { txHash, ok: false, checks: [{ name: 'on-chain transaction decodes', ok: false, detail: String(err.message || err) }] };
+      // Never surface the thrown error publicly: Soroban RPC / XDR decoder
+      // errors can carry internal RPC URLs (including key-bearing provider
+      // URLs) or upstream response bodies. Log the real error, return a
+      // fixed public detail.
+      const jobId = req.params.jobId;
+      req.log.warn({ err, jobId }, 'provenance verify: failed to fetch/decode settlement transaction');
+      const detail = /decode|xdr|envelope/i.test(String(err?.message || ''))
+        ? 'transaction could not be decoded'
+        : 'transaction could not be fetched';
+      payout = { txHash, ok: false, checks: [{ name: 'on-chain transaction decodes', ok: false, detail }] };
     }
   }
 
@@ -622,17 +667,22 @@ app.get('/oracle/:jobId/provenance/verify', async (req, res) => {
 // after JOB_RESULT_TTL_MS same as everything else in jobs.js, so very old
 // entries in the index may resolve to nothing — filtered out below rather
 // than surfaced as broken rows.
-app.get('/payers/:address/questions', async (req, res) => {
+app.get('/payers/:address/questions', rateLimited('teams', byIp), async (req, res) => {
   if (requiresAuth(req.params.address) && (await verifySession(req.query.token)) !== req.params.address) {
     return res.status(401).json({ error: 'a valid session token for this address is required — see POST /payers/:address/session' });
   }
+  const { limit, before } = parseHistoryPage(req.query);
   const ids = await getPayerQuestionIds(req.params.address);
-  const jobs = await Promise.all(ids.map((id) => getJobStatus(id)));
+  const jobs = await mapWithConcurrency(ids, 16, (id) => getJobStatus(id));
   const summary = summarizePayerQuestions(ids, jobs);
-  const { spendByCategory, spendByDay } = bucketPayerSpend(summary.questions);
+  const { page, nextBefore } = paginateQuestions(summary.questions, { limit, before });
+  const { spendByCategory, spendByDay } = bucketPayerSpend(page);
 
   res.json({
-    questions: summary.questions,
+    questions: page,
+    limit,
+    before,
+    nextBefore,
     totalTracked: summary.totalTracked,
     totalSpendStroops: summary.totalSpendStroops.toString(),
     totalSpend: stroopsToUsdc(summary.totalSpendStroops),
@@ -694,7 +744,7 @@ app.get('/payers/:address/pool', async (req, res) => {
 });
 
 // body: { token, workers: [address, ...] }
-app.post('/payers/:address/pool', rateLimited('push', byIp), async (req, res) => {
+app.post('/payers/:address/pool', rateLimited('teams', byIp), async (req, res) => {
   const { token, workers } = req.body || {};
   if (!(await requirePoolOwner(req, res, token))) return;
   await handlePoolWrite(req, res, () => addPoolWorkers(req.params.address, workers));
@@ -702,7 +752,7 @@ app.post('/payers/:address/pool', rateLimited('push', byIp), async (req, res) =>
 
 // Removes one worker. Token goes in the query string, same as the GET,
 // since DELETE bodies aren't reliably passed through by proxies.
-app.delete('/payers/:address/pool/:worker', rateLimited('push', byIp), async (req, res) => {
+app.delete('/payers/:address/pool/:worker', rateLimited('teams', byIp), async (req, res) => {
   if (!(await requirePoolOwner(req, res, req.query.token))) return;
   await handlePoolWrite(req, res, () => removePoolWorkers(req.params.address, [req.params.worker]));
 });
@@ -739,7 +789,7 @@ function teamRoute(handler) {
 }
 
 // body: { address, token, name }
-app.post('/teams', rateLimited('push', byIp), teamRoute(async (req, res, actor) => {
+app.post('/teams', rateLimited('teams', byIp), teamRoute(async (req, res, actor) => {
   res.status(201).json({ team: await createTeam(actor, req.body?.name) });
 }));
 
@@ -752,29 +802,29 @@ app.get('/teams/:teamId', teamRoute(async (req, res, actor) => {
 }));
 
 // body: { address, token, name }
-app.patch('/teams/:teamId', rateLimited('push', byIp), teamRoute(async (req, res, actor) => {
+app.patch('/teams/:teamId', rateLimited('teams', byIp), teamRoute(async (req, res, actor) => {
   res.json({ team: await renameTeam(req.params.teamId, actor, req.body?.name) });
 }));
 
-app.delete('/teams/:teamId', rateLimited('push', byIp), teamRoute(async (req, res, actor) => {
+app.delete('/teams/:teamId', rateLimited('teams', byIp), teamRoute(async (req, res, actor) => {
   await deleteTeam(req.params.teamId, actor);
   res.json({ ok: true, id: req.params.teamId });
 }));
 
 // body: { address, token, members: [address, ...], role?: 'member' | 'admin' }
-app.post('/teams/:teamId/members', rateLimited('push', byIp), teamRoute(async (req, res, actor) => {
+app.post('/teams/:teamId/members', rateLimited('teams', byIp), teamRoute(async (req, res, actor) => {
   const { members, role } = req.body || {};
   res.json({ team: await addMembers(req.params.teamId, actor, members, role ?? 'member') });
 }));
 
 // body: { address, token, role: 'member' | 'admin' | 'owner' } — 'owner' transfers ownership.
-app.patch('/teams/:teamId/members/:member', rateLimited('push', byIp), teamRoute(async (req, res, actor) => {
+app.patch('/teams/:teamId/members/:member', rateLimited('teams', byIp), teamRoute(async (req, res, actor) => {
   res.json({ team: await setMemberRole(req.params.teamId, actor, req.params.member, req.body?.role) });
 }));
 
 // Remove a member, or leave (member === address). Credentials go in the
 // query string, same as DELETE /payers/:address/pool/:worker.
-app.delete('/teams/:teamId/members/:member', rateLimited('push', byIp), teamRoute(async (req, res, actor) => {
+app.delete('/teams/:teamId/members/:member', rateLimited('teams', byIp), teamRoute(async (req, res, actor) => {
   res.json({ team: await removeMember(req.params.teamId, actor, req.params.member) });
 }));
 
@@ -782,27 +832,33 @@ app.delete('/teams/:teamId/members/:member', rateLimited('push', byIp), teamRout
 // (GET /payers/:address/questions), merged, with the same spend buckets
 // plus a per-member breakdown. Any member may read it — sharing that
 // visibility is what a team is for.
-app.get('/teams/:teamId/questions', teamRoute(async (req, res, actor) => {
+app.get('/teams/:teamId/questions', rateLimited('teams', byIp), teamRoute(async (req, res, actor) => {
   const team = await requireTeamRole(req.params.teamId, actor, 'member');
-  const perMember = await Promise.all(
-    team.members.map(async ({ address }) => {
-      const ids = await getPayerQuestionIds(address);
-      const jobs = await Promise.all(ids.map((id) => getJobStatus(id)));
-      return { address, summary: summarizePayerQuestions(ids, jobs) };
-    }),
-  );
+  const { limit, before } = parseHistoryPage(req.query);
 
-  const questions = perMember
-    .flatMap(({ address, summary }) => summary.questions.map((q) => ({ ...q, askedBy: address })))
-    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  // Bounded fan-out: at most 16 concurrent store reads at a time, instead of
+  // members × history unbounded Promise.all (up to ~20,000 concurrent GETs).
+  const perMember = await mapWithConcurrency(team.members, 16, async ({ address }) => {
+    const ids = await getPayerQuestionIds(address);
+    const jobs = await mapWithConcurrency(ids, 16, (id) => getJobStatus(id));
+    return { address, summary: summarizePayerQuestions(ids, jobs) };
+  });
+
+  const allQuestions = perMember.flatMap(({ address, summary }) =>
+    summary.questions.map((q) => ({ ...q, askedBy: address })),
+  );
+  const { page, nextBefore } = paginateQuestions(allQuestions, { limit, before });
   const totalSpendStroops = perMember.reduce((sum, m) => sum + m.summary.totalSpendStroops, 0n);
   const resolved = perMember.reduce((n, m) => n + m.summary.resolved, 0);
   const settled = perMember.reduce((n, m) => n + m.summary.settled, 0);
-  const { spendByCategory, spendByDay } = bucketPayerSpend(questions);
+  const { spendByCategory, spendByDay } = bucketPayerSpend(page);
 
   res.json({
     teamId: team.id,
-    questions,
+    questions: page,
+    limit,
+    before,
+    nextBefore,
     totalTracked: perMember.reduce((n, m) => n + m.summary.totalTracked, 0),
     totalSpendStroops: totalSpendStroops.toString(),
     totalSpend: stroopsToUsdc(totalSpendStroops),
@@ -1121,7 +1177,7 @@ app.get('/workers/:address/auto-withdraw', requireWorkerSession, async (req, res
   }
 });
 
-app.put('/workers/:address/auto-withdraw', rateLimited('push', byIp), requireWorkerSession, async (req, res) => {
+app.put('/workers/:address/auto-withdraw', rateLimited('workerSettings', byIp), requireWorkerSession, async (req, res) => {
   const { enabled, thresholdStroops, beneficiaryAddress } = req.body || {};
   try {
     const settings = await setAutoWithdrawSettings(req.params.address, { enabled, thresholdStroops, beneficiaryAddress });
@@ -1139,7 +1195,7 @@ app.put('/workers/:address/auto-withdraw', rateLimited('push', byIp), requireWor
   }
 });
 
-app.delete('/workers/:address/auto-withdraw', rateLimited('push', byIp), requireWorkerSession, async (req, res) => {
+app.delete('/workers/:address/auto-withdraw', rateLimited('workerSettings', byIp), requireWorkerSession, async (req, res) => {
   try {
     await deleteAutoWithdrawSettings(req.params.address);
     res.json({ ok: true });
@@ -1176,7 +1232,7 @@ app.get('/workers/:address/tax-profile', requireWorkerSession, async (req, res) 
   res.json(profile);
 });
 
-app.put('/workers/:address/tax-profile', rateLimited('push', byIp), requireWorkerSession, async (req, res) => {
+app.put('/workers/:address/tax-profile', rateLimited('workerSettings', byIp), requireWorkerSession, async (req, res) => {
   try {
     res.json(await saveTaxProfile(req.params.address, req.body || {}));
   } catch (err) {
@@ -1244,7 +1300,7 @@ app.post('/workers/:address/push-unsubscribe', rateLimited('push', byIp), async 
 // workerId convenience remains open (see workerAuth.js for why that's safe).
 // ---------------------------------------------------------------------
 
-mountSessionRoutes(app, '/workers', rateLimited('push', byIp));
+mountSessionRoutes(app, '/workers', rateLimited('session', byIp));
 
 // ---------------------------------------------------------------------
 // Referrals and automated onboarding — see referrals.js. Minting and
@@ -1543,7 +1599,7 @@ app.get('/anchor/config', async (req, res) => {
   }
 });
 
-app.post('/anchor/report', rateLimited('push', byIp), async (req, res) => {
+app.post('/anchor/report', rateLimited('anchor', byIp), async (req, res) => {
   const { address, token, kind, status, amount, assetCode, anchorTransactionId, tier } = req.body || {};
   if ((await verifySession(token)) !== address) {
     return res.status(401).json({ error: 'a valid session token for this address is required — see POST /payers/:address/session or /workers/:address/session' });

@@ -2,6 +2,54 @@
 
 const { extractContractCall, verifyPayout } = require('../src/provenanceVerify');
 
+describe('/oracle/:jobId/provenance/verify error redaction', () => {
+  afterEach(() => {
+    jest.resetModules();
+    jest.restoreAllMocks();
+  });
+
+  it('does not leak raw RPC/XDR error messages in the response body', async () => {
+    const secretMessage = 'https://rpc.example/key=SECRET upstream body';
+    const getTransactionEnvelope = jest.fn().mockRejectedValue(new Error(secretMessage));
+    const warn = jest.fn();
+
+    jest.resetModules();
+    jest.doMock('../src/stellar', () => ({ getTransactionEnvelope }));
+    jest.doMock('../src/db', () => ({
+      getJob: jest.fn().mockResolvedValue({
+        id: 'job-123',
+        contractId: 'CABC123',
+        functionName: 'payout',
+        args: ['recipient', '100'],
+      }),
+    }));
+
+    const express = require('express');
+    const request = require('supertest');
+    const app = express();
+    app.use((req, _res, next) => {
+      req.log = { warn };
+      next();
+    });
+
+    const registerRoutes = require('../src/server');
+    if (typeof registerRoutes === 'function') {
+      registerRoutes(app);
+    } else if (registerRoutes && typeof registerRoutes.registerRoutes === 'function') {
+      registerRoutes.registerRoutes(app);
+    }
+
+    const res = await request(app).get('/oracle/job-123/provenance/verify');
+
+    expect(JSON.stringify(res.body)).not.toContain(secretMessage);
+    expect(JSON.stringify(res.body)).not.toContain('SECRET');
+    expect(warn).toHaveBeenCalled();
+    const logged = JSON.stringify(warn.mock.calls);
+    expect(logged).toContain('job-123');
+    expect(logged).toContain(secretMessage);
+  });
+});
+
 describe('extractContractCall', () => {
   it('returns null for non-object input', () => {
     expect(extractContractCall(null)).toBeNull();
