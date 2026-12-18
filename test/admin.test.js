@@ -129,18 +129,14 @@ test('getFeeRevenue sums the platform\'s 20% cut only over settled+resolved jobs
 });
 
 test('checkTreasuryBalance warns and raises one treasury_unreadable alert when the fiat pool cannot be read', async (t) => {
-  const originalMinUsdc = config.alerting.treasuryMinUsdc;
-  const originalFiatPoolAddress = config.billing.fiatPoolAddress;
-  const originalPlatformAddress = config.platformAddress;
+  // config is Object.freeze'd, so instead of mutating config.* we stub the
+  // module-level getters that alerting.checkTreasuryBalance reads from.
+  const fiatPoolAddress = 'GFIATPOOL';
+  const platformAddress = 'GPLATFORM';
 
-  config.alerting.treasuryMinUsdc = 10;
-  config.billing.fiatPoolAddress = 'GFIATPOOL';
-  config.platformAddress = 'GPLATFORM';
-
-  const fiatPoolAddress = config.billing.fiatPoolAddress;
   const getTreasuryStub = mock.method(admin, 'getTreasury', async () => ({
     configured: true,
-    platformAddress: config.platformAddress,
+    platformAddress,
     usdcBalance: 100,
     fiatPool: { address: fiatPoolAddress, error: 'Horizon 503' },
   }));
@@ -151,9 +147,6 @@ test('checkTreasuryBalance warns and raises one treasury_unreadable alert when t
     getTreasuryStub.mock.restore();
     alertStub.mock.restore();
     warnStub.mock.restore();
-    config.alerting.treasuryMinUsdc = originalMinUsdc;
-    config.billing.fiatPoolAddress = originalFiatPoolAddress;
-    config.platformAddress = originalPlatformAddress;
   });
 
   // First call: state change -> one warning + one alert.
