@@ -37,17 +37,29 @@ POST /admin/recovery/sweep?dryRun=true
 Inspect the response and confirm the classifications look correct before doing
 anything irreversible.
 
+`dryRun` is parsed strictly. It may be supplied either as a query parameter or
+as a field in the JSON request body, and accepts only these values
+(case-insensitive):
+
+- dry run: `true`, `1`, `yes`
+- live sweep: `false`, `0`, `no`
+
+Any other value for `dryRun`, or a misspelled key such as `dryrun`, returns
+`400` and no sweep is performed.
+
 ### Real sweep
 
-Once the dry run looks right, run the sweep for real:
+Once the dry run looks right, run the sweep for real. A live sweep requires the
+explicit `confirm=live` flag:
 
 ```
-POST /admin/recovery/sweep
+POST /admin/recovery/sweep?confirm=live
 ```
 
 This performs the same classification and then issues refunds for the
-questions that need them. Re-running is safe: already-recovered questions are
-no longer `Pending` on-chain and are skipped.
+questions that need them. Omitting `confirm=live` returns `400` without
+refunding anything. Re-running is safe: already-recovered questions are no
+longer `Pending` on-chain and are skipped.
 
 ## Classifications
 

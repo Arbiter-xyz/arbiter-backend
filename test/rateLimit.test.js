@@ -12,7 +12,8 @@ test('allows up to max requests within the window, then rejects', async () => {
   const key = `test-${Date.now()}`;
   let allowedCount = 0;
   for (let i = 0; i < 5; i += 1) {
-    if (await checkRateLimit(key, 3, 60_000)) allowedCount += 1;
+    const result = await checkRateLimit(key, 3, 60_000);
+    if (result.allowed) allowedCount += 1;
   }
   assert.equal(allowedCount, 3);
 });
@@ -20,9 +21,21 @@ test('allows up to max requests within the window, then rejects', async () => {
 test('different keys have independent limits', async () => {
   const keyA = `a-${Date.now()}`;
   const keyB = `b-${Date.now()}`;
-  assert.equal(await checkRateLimit(keyA, 1, 60_000), true);
-  assert.equal(await checkRateLimit(keyA, 1, 60_000), false);
-  assert.equal(await checkRateLimit(keyB, 1, 60_000), true, 'a different key must not be affected by keyA being exhausted');
+  assert.equal((await checkRateLimit(keyA, 1, 60_000)).allowed, true);
+  assert.equal((await checkRateLimit(keyA, 1, 60_000)).allowed, false);
+  assert.equal((await checkRateLimit(keyB, 1, 60_000)).allowed, true, 'a different key must not be affected by keyA being exhausted');
+});
+
+test('tripped bucket returns allowed: false with a positive retryAfterMs within the window', async () => {
+  const key = `retry-${Date.now()}`;
+  const windowMs = 60_000;
+  const first = await checkRateLimit(key, 1, windowMs);
+  assert.equal(first.allowed, true);
+
+  const second = await checkRateLimit(key, 1, windowMs);
+  assert.equal(second.allowed, false);
+  assert.ok(second.retryAfterMs > 0, 'retryAfterMs must be positive when the bucket is tripped');
+  assert.ok(second.retryAfterMs <= windowMs, 'retryAfterMs must not exceed the configured window');
 });
 
 test('settleClaudeBudget refunds over-reserved budget via store.decr without throwing (#251)', async () => {

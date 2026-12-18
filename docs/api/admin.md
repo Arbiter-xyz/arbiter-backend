@@ -244,12 +244,25 @@ Schedules a new maintenance window. Backed by
 ### `POST /admin/recovery/sweep`
 
 - **Auth:** `requireAdmin`
-- **Mutating:** **Yes**, unless `dryRun=true`.
-- **Query:** `dryRun` — when `true`, reports what *would* be swept without
-  mutating state.
+- **Mutating:** **Yes**, unless `dryRun` is truthy.
+- **Query / Body:** `dryRun` — may be supplied as a query parameter or as a
+  JSON body field. Parsing is strict and case-insensitive:
+  - `true`, `1`, `yes` → dry run (reports what *would* be swept without
+    mutating state).
+  - `false`, `0`, `no` → live sweep.
+  - Any other value, or a misspelled key (e.g. `dryrun`), returns
+    `400 Bad Request` without sweeping.
+- **Query / Body:** `confirm` — a live sweep requires the explicit
+  `confirm=live` flag (query or JSON body). If `dryRun` is false/absent and
+  `confirm=live` is not supplied, the route returns `400 Bad Request` without
+  sweeping.
 - **Response:** `{ swept: number, dryRun: boolean, ... }`
+- **Errors:** `400 Bad Request` for an unrecognised `dryRun` value, a
+  misspelled key, or a live sweep without `confirm=live`.
 
-Runs the recovery sweep. With `dryRun=true` this is effectively read-only.
+Runs the recovery sweep. With a truthy `dryRun` this is effectively read-only.
+Always run the dry run first, then repeat the request with `dryRun=false` and
+`confirm=live` to perform the live sweep.
 
 ---
 
