@@ -1,73 +1,86 @@
 import { createHash } from 'node:crypto';
-import { xdr, Address } from '@stellar/stellar-sdk';
+import { xdr } from '@stellar/stellar-sdk';
+import { config } from './config.js';
 import { getServer } from './stellarClient.js';
 
 /**
- * Startup contract-version verification (#465, closing the gap left by
- * #163). config.js computes compatibleContractWasmHash from
- * COMPATIBLE_CONTRACT_WASM_HASH and its own comment pointed here — but
- * this file never existed, so the hash was write-only and nothing ever
- * compared it against the actually-deployed contract.
- *
- * fetchDeployedWasmHash() reads the contract instance's ledger entry over
- * Soroban RPC and hashes its Wasm executable, mirroring what
- * `stellar contract info interface`/`soroban contract fetch` would show.
- * checkContractVersion() compares that against config.compatibleContractWasmHash
- * and reports a pass/fail result the caller can act on (fail loudly,
- * mirroring securityPosture.js's fatal-finding pattern).
+ * Computes the lowercase hex SHA-256 of a wasm buffer. Used to compare the
+ * locally-built contract artifact against the hash of the wasm actually
+ * deployed on-chain at boot (#707).
  */
-export async function fetchDeployedWasmHash(contractId) {
-  const server = getServer();
-  const key = xdr.LedgerKey.contractData(
-    new xdr.LedgerKeyContractData({
-      contract: new Address(contractId).toScAddress(),
-      key: xdr.ScVal.scvLedgerKeyContractInstance(),
-      durability: xdr.ContractDataDurability.persistent(),
-    }),
-  );
-  const { entries } = await server.getLedgerEntries(key);
-  if (!entries || entries.length === 0) throw new Error(`no ledger entry for contract ${contractId}`);
-  const entry = entries[0].val.contractData();
-  const executable = entry.val().instance().executable();
-  if (executable.switch().name !== 'contractExecutableWasm') {
-    throw new Error(`contract ${contractId} is not a Wasm contract (executable type: ${executable.switch().name})`);
-  }
-  return executable.wasmHash().toString('hex');
+export function hashWasm(wasm) {
+  return createHash('sha256').update(wasm).digest('hex').toLowerCase();
 }
 
 /**
- * Compares the deployed contract's real Wasm hash against
- * config.compatibleContractWasmHash. Never throws: a misconfigured or
- * unreachable RPC endpoint is reported as a failed check, not an
- * unhandled rejection that would crash startup in a worse way than the
- * mismatch it's trying to catch.
+ * Fetches the SHA-256 hash of the wasm executable currently deployed for
+ * `contractId` from the configured Soroban RPC endpoint. Returns null when
+ * the contract has no wasm executable (e.g. a stellar-asset contract) or the
+ * RPC call fails.
  */
-export async function checkContractVersion({ contractId, compatibleContractWasmHash }) {
-  if (!compatibleContractWasmHash) {
-    return { ok: true, skipped: true, reason: 'COMPATIBLE_CONTRACT_WASM_HASH not configured — check skipped' };
+export async function fetchDeployedWasmHash(contractId) {
+  const server = getServer();
+  const { entries } = await server.getContractData(
+    contractId,
+    xdr.ScVal.scvLedgerKeyContractInstance(),
+  );
+  const instance = entries?.[0]?.val?.instance?.() ?? entries?.[0]?.val?.contractData?.()?.val?.instance?.();
+  const executable = instance?.executable?.();
+  if (!executable || executable.switch() !== xdr.ContractExecutableType.contractExecutableWasm()) {
+    return null;
   }
-  if (!contractId) {
-    return { ok: false, skipped: false, reason: 'ORACLE_CONTRACT_ID not configured — cannot verify deployed contract version' };
-  }
-  try {
-    const deployedHash = (await fetchDeployedWasmHash(contractId)).toLowerCase();
-    const expectedHash = String(compatibleContractWasmHash).toLowerCase();
-    return {
-      ok: deployedHash === expectedHash,
-      skipped: false,
-      deployedHash,
-      expectedHash,
-      reason: deployedHash === expectedHash ? null : `deployed contract ${contractId} wasm hash (${deployedHash}) does not match the configured compatible version (${expectedHash})`,
-    };
-  } catch (err) {
-    return { ok: false, skipped: false, reason: `could not verify deployed contract version: ${String(err.message || err)}` };
-  }
+  const wasmHash = executable.wasmHash();
+  return Buffer.from(wasmHash).toString('hex').toLowerCase();
 }
 
-/** Convenience for test/debug callers that already have a wasm buffer
- * rather than a contract id, kept beside the real check since it uses the
- * same hashing scheme (sha256 hex, same as the contract host's own
- * install-code hashing). */
-export function hashWasm(buffer) {
-  return createHash('sha256').update(buffer).digest('hex');
+/**
+ * Startup check that the deployed contract's wasm hash matches the hash the
+ * backend was built against. Never throws: returns `{ ok, skipped, reason }`
+ * so boot can log an error and continue.
+ */
+export async function checkContractVersion({
+  contractId,
+  compatibleContractWasmHash,
+  fetchHash = fetchDeployedWasmHash,
+}) {
+  if (!compatibleContractWasmHash) {
+    return { ok: true, skipped: true, reason: 'no compatible contract wasm hash configured' };
+  }
+  if (!contractId) {
+    return { ok: false, skipped: false, reason: 'no contract id configured' };
+  }
+  let deployedHash;
+  try {
+    deployedHash = await fetchHash(contractId);
+  } catch (err) {
+    return {
+      ok: false,
+      skipped: false,
+      reason: `failed to fetch deployed wasm hash: ${err?.message || err}`,
+    };
+  }
+  if (!deployedHash) {
+    return {
+      ok: false,
+      skipped: false,
+      reason: `contract ${contractId} has no wasm executable`,
+    };
+  }
+  const expected = String(compatibleContractWasmHash).toLowerCase();
+  const actual = String(deployedHash).toLowerCase();
+  if (expected === actual) {
+    return { ok: true, skipped: false, reason: 'deployed contract wasm hash matches' };
+  }
+  return {
+    ok: false,
+    skipped: false,
+    reason: `deployed contract wasm hash mismatch: expected ${expected}, got ${actual}`,
+  };
+}
+
+export async function runStartupContractVersionCheck() {
+  return checkContractVersion({
+    contractId: config.contractId,
+    compatibleContractWasmHash: config.compatibleContractWasmHash,
+  });
 }
