@@ -171,6 +171,31 @@ test('the gate is a no-op on a primary', () => {
   assert.equal(runGate(gate, 'POST', '/oracle').passed, true);
 });
 
+test('a canary with the default read paths serves GET /metrics (#740)', async () => {
+  const { config } = await import('../src/config.js');
+  const gate = createReadOnlyGate({ role: 'canary', readPaths: config.canary.readPaths });
+  assert.equal(runGate(gate, 'GET', '/metrics').passed, true);
+  assert.equal(runGate(gate, 'HEAD', '/metrics').passed, true);
+  assert.equal(runGate(gate, 'POST', '/metrics').passed, false, 'metrics stays read-only');
+
+  // Even with no configured read paths at all, /metrics is served.
+  const bare = createReadOnlyGate({ role: 'canary', readPaths: [] });
+  assert.equal(runGate(bare, 'GET', '/metrics').passed, true);
+});
+
+test('read-path entries support :param segments, trailing * and trailing slashes (#740)', () => {
+  const gate = createReadOnlyGate({ role: 'canary', readPaths: ['/oracle/:jobId', '/health', '/leaderboard/*'] });
+
+  assert.equal(runGate(gate, 'GET', '/oracle/123').passed, true);
+  assert.equal(runGate(gate, 'GET', '/health/').passed, true, 'trailing slash normalized');
+  assert.equal(runGate(gate, 'GET', '/leaderboard/xp').passed, true, 'trailing * prefix');
+
+  // :param matches exactly one segment, and the method gate still applies.
+  assert.equal(runGate(gate, 'GET', '/oracle/123/cancel').passed, false);
+  assert.equal(runGate(gate, 'POST', '/oracle/123/cancel').passed, false);
+  assert.equal(runGate(gate, 'POST', '/oracle/123').passed, false);
+});
+
 test('drain waits for every tracked fulfillment to settle, resolved or failed', async () => {
   let t = 0;
   const drain = createDrainController({ now: () => t, sleep: async (ms) => { t += ms; await tick(); }, pollMs: 10 });

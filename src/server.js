@@ -445,14 +445,18 @@ app.post('/oracle', refuseWhileDraining, rateLimited('oracle', byIp), async (req
       return res.status(402).json({ error: 'insufficient credit balance — top up via POST /billing/checkout' });
     }
 
+    // Two separate try blocks (#730): only an askMetered() failure may
+    // refund and 503. Once the charge happened, the question is live — a
+    // settleReservation() failure (e.g. a Redis error on hdel/incrBy) must
+    // not refund, must not tell the client to retry (they would be charged
+    // twice), and still answers 202 with the job.
+    let result;
     try {
-      const result = await askMetered(config.billing.fiatPoolAddress, question, tier, category, {
+      result = await askMetered(config.billing.fiatPoolAddress, question, tier, category, {
         ownerAccountId: apiKeyAccountId, // routes this customer's settlement webhooks
         consensusRule: consensus.rule,
         questionId: reservedQuestionId,
       });
-      await settleReservation(apiKeyAccountId, maxStroops, Number(result.amountStroops), reservedQuestionId);
-      return res.status(202).json({ ...result, statusUrl: `/oracle/${result.jobId}` });
     } catch (err) {
       // Refund the reservation in full — this failure is the platform's
       // pooled float running low, never the customer's fault, so it should
@@ -463,6 +467,19 @@ app.post('/oracle', refuseWhileDraining, rateLimited('oracle', byIp), async (req
       req.log.error({ err, apiKeyAccountId }, 'fiat-pool charge failed — platform pooled balance may be low');
       return res.status(503).json({ error: 'temporarily unable to process — try again shortly' });
     }
+    try {
+      await settleReservation(apiKeyAccountId, maxStroops, Number(result.amountStroops), reservedQuestionId);
+    } catch (err) {
+      // The durable pending-reservation record stays in the store: once the
+      // store recovers, reconcilePendingReservations() settles it against
+      // this job's real amount (or refunds it if the job vanished), exactly
+      // as this request would have.
+      req.log.error(
+        { err, apiKeyAccountId, questionId: reservedQuestionId, jobId: result.jobId },
+        'settleReservation failed after a successful charge — leaving the pending reservation for the sweep',
+      );
+    }
+    return res.status(202).json({ ...result, statusUrl: `/oracle/${result.jobId}` });
   }
 
   if (payerAddress) {

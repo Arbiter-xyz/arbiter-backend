@@ -103,17 +103,52 @@ export function createSignerLock({
   return Object.freeze({ run, instanceId, role });
 }
 
+/** Strip trailing slashes so `/health/` and `/health` compare equal. */
+function normalizeReadPath(p) {
+  return p.length > 1 ? p.replace(/\/+$/, '') : p;
+}
+
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Compile one CANARY_READ_PATHS entry to a RegExp (#740):
+ *   `/health`        → exact match (after trailing-slash normalization)
+ *   `/oracle/:jobId` → `:name` matches exactly one path segment
+ *   `/oracle/*`      → trailing `*` matches everything under the prefix
+ */
+function compileReadPattern(entry) {
+  const norm = normalizeReadPath(entry);
+  if (norm.endsWith('/*')) {
+    return new RegExp(`^${escapeRegExp(norm.slice(0, -1))}.*$`);
+  }
+  const source = norm
+    .split('/')
+    .map((seg) => (seg.startsWith(':') ? '[^/]+' : escapeRegExp(seg)))
+    .join('/');
+  return new RegExp(`^${source}$`);
+}
+
 /**
  * Express middleware: on a canary, only GET/HEAD for `readPaths` get
  * through. Everything else is a 503 with Retry-After, which a traffic
  * splitter can route to the primary and which a client retry will
  * (probabilistically) land on the primary anyway. A no-op on a primary.
+ *
+ * `readPaths` entries are exact paths, `:param` segment patterns, or a
+ * trailing-`*` prefix; `GET /metrics` is always allowed regardless of the
+ * list — the canary runbook's sign-off watches it and the endpoint has its
+ * own METRICS_TOKEN gate (#740).
  */
 export function createReadOnlyGate({ role, readPaths = [] }) {
-  const allowed = new Set(readPaths);
+  const patterns = readPaths.map(compileReadPattern);
   return function readOnlyGate(req, res, next) {
     if (role !== 'canary') return next();
-    if ((req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') && allowed.has(req.path)) return next();
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+      const path = normalizeReadPath(req.path);
+      if (path === '/metrics' || patterns.some((re) => re.test(path))) return next();
+    }
     res.set('Retry-After', '1');
     res.set('X-Arbiter-Instance-Role', 'canary');
     return res.status(503).json({ error: 'this instance is a read-only canary; retry against the primary' });
