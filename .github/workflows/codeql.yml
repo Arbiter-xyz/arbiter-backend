@@ -1,0 +1,62 @@
+# CodeQL static analysis for the JavaScript/TypeScript sources (#701).
+#
+# Runs on pushes to main, on pull requests, and on a weekly schedule so
+# newly disclosed query packs get a fresh pass even without code changes.
+# docs/** is excluded: prose cannot introduce code findings and it keeps
+# documentation-only PRs from paying the analysis cost.
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+  pull_request:
+    paths-ignore:
+      - "docs/**"
+  schedule:
+    # Weekly, Monday 06:00 UTC — same slot as dependabot.
+    - cron: "0 6 * * 1"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      # Required to upload results to the Security tab / code scanning API.
+      security-events: write
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: javascript-typescript
+            # Scope the analysis to the shipped code; tests and fixtures are
+            # excluded on purpose (they rarely ship and double the runtime).
+            paths: |
+              src
+              scripts
+              mcp-server
+              sdk/typescript
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          # security-extended adds the high-precision recall-oriented queries
+          # on top of the default security-and-quality suite.
+          queries: +security-extended
+          paths: ${{ matrix.paths }}
+
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:${{ matrix.language }}"

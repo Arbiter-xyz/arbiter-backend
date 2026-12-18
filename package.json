@@ -13,7 +13,8 @@
     "verify-provenance": "node scripts/verify-provenance.js",
     "boot-smoke-test": "node scripts/boot-smoke-test.js",
     "canary:preflight": "node scripts/canary-preflight.js",
-    "check:env": "node scripts/check-env-example.js"
+    "check:env": "node scripts/check-env-example.js",
+    "check:docs": "node scripts/check-doc-links.js"
   },
   "keywords": [],
   "author": "",
