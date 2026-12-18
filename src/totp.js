@@ -38,6 +38,27 @@ export function base32Decode(input) {
   return Buffer.from(bytes);
 }
 
+/**
+ * Validates an ADMIN_TOTP_SECRET at config load so a misconfigured secret
+ * fails fast with a clear error instead of silently rejecting every code.
+ * Throws on an empty or non-base32 secret; returns the decoded Buffer.
+ */
+export function validateTotpSecret(secret) {
+  if (typeof secret !== 'string' || secret.trim() === '') {
+    throw new Error('ADMIN_TOTP_SECRET is required and must be a non-empty base32 string');
+  }
+  let decoded;
+  try {
+    decoded = base32Decode(secret);
+  } catch (err) {
+    throw new Error(`ADMIN_TOTP_SECRET is not valid base32: ${err.message}`);
+  }
+  if (decoded.length === 0) {
+    throw new Error('ADMIN_TOTP_SECRET is not valid base32: decoded to zero bytes');
+  }
+  return decoded;
+}
+
 /** HOTP (RFC 4226): HMAC-SHA1 over the 8-byte big-endian counter, dynamic
  * truncation, modulo 10^DIGITS. */
 function hotp(secretBuf, counter) {
