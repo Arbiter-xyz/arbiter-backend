@@ -28,6 +28,9 @@ In particular:
 - The payment/settlement flow (`/oracle`, `billing.js`, webhook signing and
   delivery) and the admin/ops console (`/admin/*`).
 
+See [`docs/architecture/money-flows.md`](docs/architecture/money-flows.md)
+for every path that moves funds, who signs it, and the trust assumptions.
+
 Out of scope: the on-chain contract itself (report to
 [arbiter-contract](https://github.com/Arbiter-xyz/arbiter-contract)), the
 client SDKs' non-security bugs, and findings that require a compromised
