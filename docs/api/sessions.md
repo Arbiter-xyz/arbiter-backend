@@ -7,7 +7,7 @@ The same flow is mounted twice:
 - Payer routes: `/payers/:address/session*`
 - Worker routes: `/workers/:address/session*`
 
-Both mounts are rate limited per IP. The only difference between them is which address namespace the token is valid for; a token issued under `/payers` will not authenticate `/workers` routes and vice versa.
+Both mounts are rate limited per IP and issue the same kind of token — the payload is `{ address, exp, sid }` with no namespace — so they differ only in URL naming. A session token proves control of the address it was issued for and is accepted by **every** address-scoped route regardless of which mount issued it: payer routes (`/payers/...`), worker routes (`/workers/...`, `/app/...`), teams, webhooks, and `POST /anchor/report`.
 
 The flow has four steps:
 
@@ -80,10 +80,10 @@ Request body:
 { "signedXdr": "AAAAAgAAAAB..." }
 ```
 
-On success the response contains the session token and its expiry:
+On success the response contains the session token and its expiry. `expiresAt` is a Unix timestamp in **milliseconds** (a number, not an ISO string):
 
 ```json
-{ "token": "…", "expiresAt": "2024-01-01T12:00:00.000Z" }
+{ "token": "…", "expiresAt": 1704110400000 }
 ```
 
 Errors:
@@ -115,7 +115,7 @@ A missing, expired, or invalid token results in `401`.
 
 ## Token lifetime
 
-Session tokens are valid for `WORKER_SESSION_TTL_MS` milliseconds, defaulting to **12 hours**. The `expiresAt` field returned by step 3 tells you exactly when the current token stops being accepted. When a token expires, repeat the challenge/sign/exchange flow to obtain a new one.
+Session tokens are valid for `WORKER_SESSION_TTL_MS` milliseconds, defaulting to **12 hours**. The `expiresAt` field returned by step 3 is the expiry as a Unix timestamp in milliseconds (e.g. `1704110400000`) and tells you exactly when the current token stops being accepted. When a token expires, repeat the challenge/sign/exchange flow to obtain a new one.
 
 ## Secret rotation
 
@@ -134,4 +134,4 @@ Request body:
 { "token": "…" }
 ```
 
-Revoking invalidates the token immediately, before its natural expiry. Use this when a key may be compromised or when a client is being decommissioned. The endpoint returns `401` if the supplied token is not valid for the given `:address` (for example, it has already expired, was issued for a different address, or was issued under the other mount).
+Revoking invalidates the token immediately, before its natural expiry. Use this when a key may be compromised or when a client is being decommissioned. The endpoint returns `401` if the supplied token is not valid for the given `:address` (for example, it has already expired, or was issued for a different address).
