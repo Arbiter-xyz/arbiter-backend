@@ -4,6 +4,9 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Keypair, Transaction } from '@stellar/stellar-sdk';
+import { yearOf, monthOf } from '../src/earnings.js';
+import { setAutoWithdrawSettings, indexWorker, MAX_TRACKED_WORKERS } from '../src/autoWithdraw.js';
+import { store } from '../src/store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let nextPort = 4100 + Math.floor(Math.random() * 500); // avoid clashing with a locally-running dev server
@@ -727,5 +730,90 @@ describe('private worker pool routes and consensusMode validation over real HTTP
     const body = await res.json();
     assert.equal(body.consensusMode, 'numeric-tolerance');
     assert.deepEqual(body.consensusTolerance, { percent: 1 });
+  });
+});
+
+describe('GET /health store reachability timeout (#725)', () => {
+  let server;
+  let base;
+
+  before(async () => {
+    server = startServer({ HEALTH_STORE_PING_TIMEOUT_MS: '1000' });
+    await server.ready;
+    base = `http://localhost:${server.port}`;
+  });
+
+  after(() => server.child.kill());
+
+  test('/health responds within ~1s with storeReachable: false when ping() never resolves', async () => {
+    const originalPing = store.client.ping;
+    store.client.ping = () => new Promise(() => {}); // never resolves
+    try {
+      const started = Date.now();
+      const res = await fetch(`${base}/health`);
+      const elapsed = Date.now() - started;
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.storeReachable, false);
+      assert.ok(elapsed < 2000, `/health took ${elapsed}ms, expected ~1s`);
+    } finally {
+      store.client.ping = originalPing;
+    }
+  });
+});
+
+describe('tax year bucketing by configured timezone (#722)', () => {
+  const ts = new Date('2026-12-31T23:30:00-08:00').getTime();
+
+  test('a credit at 2026-12-31T23:30:00-08:00 lands in 2026 for America/Los_Angeles', () => {
+    assert.equal(yearOf(ts, 'America/Los_Angeles'), 2026);
+    assert.equal(monthOf(ts, 'America/Los_Angeles'), 12);
+  });
+
+  test('the same credit lands in 2027 for UTC', () => {
+    assert.equal(yearOf(ts, 'UTC'), 2027);
+    assert.equal(monthOf(ts, 'UTC'), 1);
+  });
+});
+
+describe('auto-withdraw PUT merge semantics (#723)', () => {
+  const worker = 'GMERGETESTWORKER0000000000000000000000000000000000000000000';
+  const beneficiary = 'GBENEFICIARY000000000000000000000000000000000000000000000';
+
+  test('PUT { thresholdStroops } keeps the stored beneficiary and enabled flag', async () => {
+    await setAutoWithdrawSettings(worker, { enabled: false, thresholdStroops: 100, beneficiaryAddress: beneficiary });
+    const updated = await setAutoWithdrawSettings(worker, { thresholdStroops: 250 });
+    assert.equal(updated.thresholdStroops, 250);
+    assert.equal(updated.beneficiaryAddress, beneficiary);
+    assert.equal(updated.enabled, false);
+  });
+
+  test('PUT { beneficiaryAddress: null } clears the beneficiary', async () => {
+    await setAutoWithdrawSettings(worker, { enabled: true, thresholdStroops: 100, beneficiaryAddress: beneficiary });
+    const updated = await setAutoWithdrawSettings(worker, { beneficiaryAddress: null });
+    assert.equal(updated.beneficiaryAddress, null);
+    assert.equal(updated.thresholdStroops, 100);
+    assert.equal(updated.enabled, true);
+  });
+
+  test('changing only the threshold still drops any pending transaction', async () => {
+    await setAutoWithdrawSettings(worker, { enabled: true, thresholdStroops: 100, beneficiaryAddress: beneficiary });
+    await store.set(`auto-withdraw-pending:${worker}`, JSON.stringify({ hash: 'abc' }));
+    await setAutoWithdrawSettings(worker, { thresholdStroops: 300 });
+    const pending = await store.get(`auto-withdraw-pending:${worker}`);
+    assert.equal(pending, null);
+  });
+});
+
+describe('auto-withdraw sweep index cap (#724)', () => {
+  test('filling the index to the cap leaves the first worker still swept', async () => {
+    const first = 'GFIRSTWORKER0000000000000000000000000000000000000000000000';
+    await indexWorker(first);
+    for (let i = 1; i < MAX_TRACKED_WORKERS; i += 1) {
+      await indexWorker(`GWORKER${String(i).padStart(52, '0')}`);
+    }
+    const known = JSON.parse(await store.get('auto-withdraw-workers') || '[]');
+    assert.ok(known.includes(first), 'first worker must not be evicted from the sweep index');
+    assert.ok(known.length <= MAX_TRACKED_WORKERS);
   });
 });

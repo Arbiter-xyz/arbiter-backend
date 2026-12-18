@@ -98,7 +98,13 @@ function presentPending(pending) {
 async function indexWorker(workerAddress) {
   const known = (await store.get(INDEX_KEY)) || [];
   if (known.includes(workerAddress)) return;
-  await store.set(INDEX_KEY, [workerAddress, ...known].slice(0, MAX_TRACKED_WORKERS));
+  if (known.length >= MAX_TRACKED_WORKERS) {
+    throw new AutoWithdrawError(
+      `auto-withdraw worker index is full (${MAX_TRACKED_WORKERS} workers); cannot opt in another worker without evicting an existing one`,
+      409,
+    );
+  }
+  await store.set(INDEX_KEY, [workerAddress, ...known]);
 }
 
 async function unindexWorker(workerAddress) {
@@ -116,18 +122,24 @@ export async function getAutoWithdrawSettings(workerAddress) {
   return { ...presentSettings(settings), pending: presentPending(pending) };
 }
 
-/** Creates or replaces a worker's settings. `enabled: false` keeps the
- * stored threshold (so re-enabling is one flag) but stops all checks and
- * drops any pending transaction. Changing the threshold or beneficiary
- * also drops a pending transaction, since it was prepared under the old
- * terms. */
-export async function setAutoWithdrawSettings(workerAddress, { enabled = true, thresholdStroops, beneficiaryAddress = null } = {}) {
+/** Creates or updates a worker's settings with PUT merge semantics: any
+ * field left `undefined` keeps its stored value. Clearing the beneficiary
+ * requires an explicit `beneficiaryAddress: null`; `enabled` defaults to
+ * the stored value (or `true` when no settings exist yet). `enabled: false`
+ * keeps the stored threshold (so re-enabling is one flag) but stops all
+ * checks and drops any pending transaction. Changing the threshold or
+ * beneficiary also drops a pending transaction, since it was prepared under
+ * the old terms. */
+export async function setAutoWithdrawSettings(workerAddress, { enabled, thresholdStroops, beneficiaryAddress } = {}) {
   if (!StrKey.isValidEd25519PublicKey(workerAddress)) {
     throw new AutoWithdrawError('auto-withdraw needs a real Stellar worker address');
   }
-  if (typeof enabled !== 'boolean') throw new AutoWithdrawError('enabled must be a boolean');
 
   const current = await store.get(SETTINGS_PREFIX + workerAddress);
+
+  const nextEnabled = enabled === undefined ? (current ? current.enabled : true) : enabled;
+  if (typeof nextEnabled !== 'boolean') throw new AutoWithdrawError('enabled must be a boolean');
+
   const threshold =
     thresholdStroops !== undefined && thresholdStroops !== null
       ? parseThreshold(thresholdStroops)
@@ -136,29 +148,34 @@ export async function setAutoWithdrawSettings(workerAddress, { enabled = true, t
         : null;
   if (threshold === null) throw new AutoWithdrawError('thresholdStroops is required');
 
-  if (beneficiaryAddress !== null && beneficiaryAddress !== undefined) {
+  let nextBeneficiary;
+  if (beneficiaryAddress === undefined) {
+    nextBeneficiary = current ? current.beneficiaryAddress || null : null;
+  } else if (beneficiaryAddress === null) {
+    nextBeneficiary = null;
+  } else {
     if (typeof beneficiaryAddress !== 'string' || !isValidBeneficiary(beneficiaryAddress)) {
       throw new AutoWithdrawError('beneficiaryAddress must be a valid Stellar account or contract address');
     }
-    if (beneficiaryAddress === workerAddress) beneficiaryAddress = null;
+    nextBeneficiary = beneficiaryAddress === workerAddress ? null : beneficiaryAddress;
   }
 
   const next = {
-    enabled,
+    enabled: nextEnabled,
     thresholdStroops: threshold.toString(),
-    beneficiaryAddress: beneficiaryAddress || null,
+    beneficiaryAddress: nextBeneficiary,
     updatedAt: Date.now(),
   };
   await store.set(SETTINGS_PREFIX + workerAddress, next);
 
   const termsChanged =
     !current ||
-    !enabled ||
+    !nextEnabled ||
     current.thresholdStroops !== next.thresholdStroops ||
     (current.beneficiaryAddress || null) !== next.beneficiaryAddress;
   if (termsChanged) await store.delete(PENDING_PREFIX + workerAddress);
 
-  if (enabled) await indexWorker(workerAddress);
+  if (nextEnabled) await indexWorker(workerAddress);
   else await unindexWorker(workerAddress);
 
   return presentSettings(next);
@@ -346,4 +363,10 @@ export function startAutoWithdrawSweep() {
 export function stopAutoWithdrawSweep() {
   if (sweepHandle) clearInterval(sweepHandle);
   sweepHandle = null;
+}
+
+/** Current number of workers in the sweep index, for /metrics. */
+export async function getAutoWithdrawIndexSize() {
+  const workers = (await store.get(INDEX_KEY)) || [];
+  return workers.length;
 }

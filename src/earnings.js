@@ -1,7 +1,9 @@
 import { store } from './store.js';
+import { config } from './config.js';
 
 /**
- * Per-worker earnings and withdrawal ledger, bucketed by UTC calendar year.
+ * Per-worker earnings and withdrawal ledger, bucketed by calendar year in the
+ * configured tax timezone (config.tax.timezone, IANA name, default UTC).
  * The contract only keeps a running Owed balance per worker, not a history
  * of what was credited when, so an annual summary (taxReport.js) has to be
  * built from this backend's own record of every settlement it drove.
@@ -12,7 +14,9 @@ import { store } from './store.js';
  *
  * Durable, no TTL: tax records have to outlive a job record's TTL by years.
  * Bucketing by year keeps each key bounded to one year's activity instead
- * of one list that grows forever.
+ * of one list that grows forever. The storage key format
+ * `earnings-credits:<worker>:<year>` is unchanged; the year is derived in
+ * the configured tax timezone at write time.
  */
 
 const CREDIT_PREFIX = 'earnings-credits:';
@@ -26,8 +30,22 @@ const EARNER_INDEX_PREFIX = 'earnings-workers:';
 const PLATFORM_FEE_BPS = 2000n;
 const BPS_DENOM = 10_000n;
 
-function yearOf(ts) {
-  return new Date(ts).getUTCFullYear();
+const yearFormatters = new Map();
+
+function formatterFor(timeZone) {
+  let fmt = yearFormatters.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric' });
+    yearFormatters.set(timeZone, fmt);
+  }
+  return fmt;
+}
+
+/** Calendar year of `ts` in the configured tax timezone (default UTC). */
+export function yearOf(ts, timeZone = config.tax.timezone) {
+  const parts = formatterFor(timeZone).formatToParts(new Date(ts));
+  const yearPart = parts.find((p) => p.type === 'year');
+  return Number(yearPart.value);
 }
 
 /** Each matching worker's share of a resolved question, with integer

@@ -219,6 +219,19 @@ function trustProxy() {
   return Number.isInteger(n) && n > 0 ? n : false;
 }
 
+// Validates TAX_TIMEZONE as an IANA timezone name via Intl.DateTimeFormat.
+// Unset/empty defaults to 'UTC'; an unrecognized zone throws at startup.
+function taxTimezone() {
+  const raw = (process.env.TAX_TIMEZONE || '').trim();
+  const tz = raw || 'UTC';
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+  } catch {
+    throw new Error(`TAX_TIMEZONE must be a valid IANA timezone name, got ${JSON.stringify(raw)}`);
+  }
+  return tz;
+}
+
 // True when this process looks like a real deployment: NODE_ENV=production
 // or any of securityPosture.js's production signals (e.g. a platform secret
 // or contract id being configured). Used to pick production-safe defaults
@@ -496,6 +509,19 @@ export const config = Object.freeze({
     // How often the sweep checks every opted-in worker's Owed balance.
     sweepIntervalMs: num(process.env.AUTO_WITHDRAW_SWEEP_INTERVAL_MS, 60 * 60 * 1000),
   }),
+
+  // Tax reporting (#722). Tax years and monthly buckets are computed in this
+  // IANA timezone (e.g. 'America/Los_Angeles') rather than UTC. Validated at
+  // startup so a malformed value fails fast instead of silently bucketing
+  // credits into the wrong tax year.
+  tax: Object.freeze({
+    timezone: taxTimezone(),
+  }),
+
+  // /health Redis ping timeout (#725). Bounds how long /health waits on
+  // store.client.ping() before reporting storeReachable: false, so a wedged
+  // Redis can't hang the probe.
+  healthStorePingTimeoutMs: num(process.env.HEALTH_STORE_PING_TIMEOUT_MS, 1_000),
 
   // Alert drill only (faultInjection.js). Refused in production by
   // securityPosture.js.
