@@ -11,6 +11,17 @@ import { config } from './config.js';
 
 const URL_PATTERN = /\b(?:https?:\/\/|www\.)\S+/gi;
 
+// Stable reason strings for each rejection rule. Exported so tests (and any
+// callers that branch on the reason) assert against the same source of truth
+// instead of duplicating literals that drift out of sync.
+export const ANSWER_FILTER_REASONS = Object.freeze({
+  notString: 'answer must be a string',
+  blockedLanguage: 'answer contains blocked language',
+  tooManyLinks: (max) => `answer contains more than ${max} link(s)`,
+  repeatedChars: (max) => `answer repeats a character more than ${max} times in a row`,
+  mostlyUppercase: 'answer is mostly uppercase',
+});
+
 function escapeRegExp(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -38,19 +49,19 @@ function blocklistPattern(terms) {
  */
 export function screenAnswer(answer, opts = config.answerFilter) {
   if (!opts || !opts.enabled) return { ok: true };
-  if (typeof answer !== 'string') return { ok: false, reason: 'answer must be a string' };
+  if (typeof answer !== 'string') return { ok: false, reason: ANSWER_FILTER_REASONS.notString };
 
   const text = answer.normalize('NFKC');
 
   const pattern = blocklistPattern(opts.blocklist);
   if (pattern && pattern.test(text)) {
-    return { ok: false, reason: 'answer contains blocked language' };
+    return { ok: false, reason: ANSWER_FILTER_REASONS.blockedLanguage };
   }
 
   if (opts.maxLinks >= 0) {
     const links = text.match(URL_PATTERN);
     if (links && links.length > opts.maxLinks) {
-      return { ok: false, reason: `answer contains more than ${opts.maxLinks} link(s)` };
+      return { ok: false, reason: ANSWER_FILTER_REASONS.tooManyLinks(opts.maxLinks) };
     }
   }
 
@@ -59,7 +70,7 @@ export function screenAnswer(answer, opts = config.answerFilter) {
     // "aaaaaaaaaaaa") is a classic filler/spam signal.
     const run = new RegExp(`(.)\\1{${opts.maxRepeatedChars},}`, 'su');
     if (run.test(text)) {
-      return { ok: false, reason: `answer repeats a character more than ${opts.maxRepeatedChars} times in a row` };
+      return { ok: false, reason: ANSWER_FILTER_REASONS.repeatedChars(opts.maxRepeatedChars) };
     }
   }
 
@@ -68,7 +79,7 @@ export function screenAnswer(answer, opts = config.answerFilter) {
     if (letters.length >= opts.minLettersForCaseCheck) {
       const upper = letters.filter((c) => c !== c.toLowerCase() && c === c.toUpperCase()).length;
       if (upper / letters.length > opts.maxUppercaseRatio) {
-        return { ok: false, reason: 'answer is mostly uppercase' };
+        return { ok: false, reason: ANSWER_FILTER_REASONS.mostlyUppercase };
       }
     }
   }
