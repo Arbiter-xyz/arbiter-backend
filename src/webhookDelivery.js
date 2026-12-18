@@ -151,13 +151,17 @@ export function backoffDelayMs(retryNumber, baseDelayMs = config.webhooks.retryB
 }
 
 async function recordDelivery(webhookId, patch) {
-  const key = `webhook-delivery:${webhookId}`;
-  const current = (await store.get(key)) || { delivered: 0, failed: 0 };
   const { outcome, ...rest } = patch;
+  // Counts live in their own keys through store.incr, which is atomic in
+  // both stores — a read-modify-write of one record could otherwise drop an
+  // increment when two deliveries to the same registration finish together
+  // (#736). The last-attempt fields stay a single last-write-wins record.
+  if (outcome === 'delivered') await store.incr(`webhook-delivery:${webhookId}:delivered`);
+  if (outcome === 'failed') await store.incr(`webhook-delivery:${webhookId}:failed`);
+  const key = `webhook-delivery:${webhookId}`;
+  const current = (await store.get(key)) || {};
   const next = { ...current, ...rest };
   if (outcome) next.lastOutcome = outcome;
-  if (outcome === 'delivered') next.delivered = current.delivered + 1;
-  if (outcome === 'failed') next.failed = current.failed + 1;
   await store.set(key, next);
 }
 
