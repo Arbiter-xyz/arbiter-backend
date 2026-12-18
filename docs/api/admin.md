@@ -46,7 +46,7 @@ unless otherwise noted.
 Most listing routes accept the same pagination parameters:
 
 | Parameter | Type | Default | Clamp | Notes |
-| --- | --- | --- | --- | --- |
+| --- | --- | --- | --- |
 | `limit` | integer | `50` | max `200` | Values `<= 0` or non-numeric fall back to the default. |
 | `offset` | integer | `0` | — | Negative values are treated as `0`. |
 
@@ -183,7 +183,9 @@ Lists referral earnings.
 - **Response:** `{ items: CollusionFlag[], limit, offset }`
 
 Lists collusion flags. Note the different pagination bounds from the other
-listing routes.
+listing routes. See the
+[collusion review runbook](../runbooks/collusion-review.md) for how to triage
+and clear flagged pairs.
 
 ---
 
@@ -239,6 +241,9 @@ Schedules a new maintenance window. Backed by
 - **Body:** `{ workerId? }` — when omitted, clears all flags.
 - **Response:** `{ cleared: number }`
 
+See the [collusion review runbook](../runbooks/collusion-review.md) for the
+review procedure and decision checklist.
+
 ---
 
 ### `POST /admin/recovery/sweep`
@@ -277,3 +282,5 @@ All fault-injection routes share the same auth model as the rest of `/admin`
   token/role/TOTP checks.
 - [`src/maintenanceWindows.js`](../../src/maintenanceWindows.js) — maintenance
   window storage and scheduling.
+- [Collusion review runbook](../runbooks/collusion-review.md) — how operators
+  triage and clear flagged pairs.
