@@ -72,8 +72,10 @@ test('reserveClaudeBudget beyond budget returns false', async () => {
   const allowed = await reserveClaudeBudget(remaining + 1);
   assert.equal(allowed, false);
 
-  // The over-budget reservation is still recorded by the store; clean it up.
-  await settleClaudeBudget(remaining + 1, 0);
+  // reserveClaudeBudget() rolls a rejected reservation back itself, so the
+  // counter is already back at the baseline — no settle is needed (settling
+  // here would roll it back twice; that only went unnoticed when the
+  // counter started at 0 and claudeBudgetSpent() clamped the negative).
   assert.equal(await claudeBudgetSpent(), baseline);
 });
 

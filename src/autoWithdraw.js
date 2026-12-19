@@ -46,6 +46,32 @@ const MAX_TRACKED_WORKERS = 5_000;
 // stretch the sweep past its interval, while still capping in-flight RPCs.
 const SWEEP_CONCURRENCY = 8;
 
+// Every chain/network side effect this module has, behind one object so the
+// money-moving decisions below (when to prepare, when to drop a pending
+// transaction, what to relay) are unit-testable without an RPC node, a
+// relay or a push service. Production code never touches this; tests swap
+// entries via _setAutoWithdrawDepsForTesting().
+const deps = {
+  getOwedOnChain,
+  buildWorkerWithdrawTx,
+  feeBumpWithdraw,
+  feeBumpWithdrawTo,
+  notifyWorker,
+  recordWorkerWithdrawal,
+};
+
+/** Test-only: replaces some of this module's side-effecting dependencies.
+ * Returns a function that restores the previous ones. */
+export function _setAutoWithdrawDepsForTesting(overrides) {
+  const previous = {};
+  for (const [name, fn] of Object.entries(overrides)) {
+    if (!(name in deps)) throw new Error(`unknown auto-withdraw dependency: ${name}`);
+    previous[name] = deps[name];
+    deps[name] = fn;
+  }
+  return () => Object.assign(deps, previous);
+}
+
 export class AutoWithdrawError extends Error {
   constructor(message, status = 400) {
     super(message);
@@ -189,14 +215,19 @@ export async function checkAutoWithdraw(workerAddress) {
   if (!locked) return { status: 'busy' };
 
   try {
-    const owed = await getOwedOnChain(workerAddress);
+    const owed = await deps.getOwedOnChain(workerAddress);
     const pending = await store.get(PENDING_PREFIX + workerAddress);
 
     if (pending) {
-      // A manual withdraw since this was prepared means it would now fail
-      // at apply time for insufficient Owed. Drop it and fall through to
+      // Keep it only while it can still apply. Past expiresAt its time
+      // bounds have lapsed, so it can never be submitted — and since the
+      // record itself has no TTL, keeping it would short-circuit every later
+      // check and the worker would never be offered a fresh one (#298). A
+      // manual withdraw since it was prepared means it would fail at apply
+      // time for insufficient Owed. Either way, drop it and fall through to
       // re-evaluate against the current balance.
-      if (owed >= BigInt(pending.amountStroops)) {
+      const expired = Boolean(pending.expiresAt) && Date.now() > pending.expiresAt;
+      if (!expired && owed >= BigInt(pending.amountStroops)) {
         return { status: 'pending', pending: presentPending(pending) };
       }
       await store.delete(PENDING_PREFIX + workerAddress);
@@ -208,7 +239,7 @@ export async function checkAutoWithdraw(workerAddress) {
     }
 
     const ttlMs = config.autoWithdraw.pendingTtlMs;
-    const xdr = await buildWorkerWithdrawTx(workerAddress, owed, settings.beneficiaryAddress, Math.floor(ttlMs / 1000));
+    const xdr = await deps.buildWorkerWithdrawTx(workerAddress, owed, settings.beneficiaryAddress, Math.floor(ttlMs / 1000));
     const now = Date.now();
     const expiresAt = now + ttlMs;
     const record = {
@@ -221,7 +252,7 @@ export async function checkAutoWithdraw(workerAddress) {
     await store.set(PENDING_PREFIX + workerAddress, record);
 
     try {
-      await notifyWorker(workerAddress, {
+      await deps.notifyWorker(workerAddress, {
         type: 'auto_withdraw_ready',
         amountStroops: owed.toString(),
         amount: stroopsToUsdc(owed),
@@ -262,15 +293,15 @@ export async function submitAutoWithdraw(workerAddress, signedXdr) {
   let result;
   try {
     result = pending.beneficiaryAddress
-      ? await feeBumpWithdrawTo(signedXdr, workerAddress, pending.beneficiaryAddress, pending.amountStroops)
-      : await feeBumpWithdraw(signedXdr, workerAddress, pending.amountStroops);
+      ? await deps.feeBumpWithdrawTo(signedXdr, workerAddress, pending.beneficiaryAddress, pending.amountStroops)
+      : await deps.feeBumpWithdraw(signedXdr, workerAddress, pending.amountStroops);
   } catch (err) {
     await store.delete(PENDING_PREFIX + workerAddress);
     throw new AutoWithdrawError(`auto-withdraw relay failed: ${err.message}. A fresh transaction will be prepared on the next check.`);
   }
 
   await store.delete(PENDING_PREFIX + workerAddress);
-  await recordWorkerWithdrawal(workerAddress, {
+  await deps.recordWorkerWithdrawal(workerAddress, {
     amountStroops: pending.amountStroops,
     txHash: result.hash,
     beneficiaryAddress: pending.beneficiaryAddress,

@@ -47,7 +47,11 @@ import {
   listAnchorKyc,
   listReferralEarnings,
   getReadReplicaStatus,
+  getWorkerRisk,
+  parseTransactionFilters,
+  AdminQueryError,
 } from './admin.js';
+import { mountWorkerRiskRoutes } from './workerRisk.js';
 import { listPaymentReversals } from './paymentReversals.js';
 import { getAnchorConfig, isAnchorConfigured } from './anchorClient.js';
 import { recordAnchorTransaction, recordAnchorKyc } from './anchorRecords.js';
@@ -1416,10 +1420,19 @@ app.post('/app/answer', rateLimited('answer', byIp), async (req, res) => {
 // access control.
 // ---------------------------------------------------------------------
 
+// Optional filters (#91): ?payer=&status=&outcome=&from=&to= (from
+// inclusive, to exclusive; epoch ms or ISO-8601). See listTransactions().
 app.get('/admin/transactions', requireAdmin, async (req, res) => {
   const limit = Math.min(Number(req.query.limit) || 50, 200);
   const offset = Number(req.query.offset) || 0;
-  res.json(await listTransactions({ limit, offset }));
+  let filters;
+  try {
+    filters = parseTransactionFilters(req.query);
+  } catch (err) {
+    if (err instanceof AdminQueryError) return res.status(400).json({ error: err.message });
+    throw err;
+  }
+  res.json(await listTransactions({ limit, offset, ...filters }));
 });
 
 function adminPage(query) {
@@ -1429,6 +1442,10 @@ function adminPage(query) {
 app.get('/admin/workers', requireAdmin, async (req, res) => {
   res.json({ workers: await listWorkers(adminPage(req.query)) });
 });
+
+// Informational per-worker risk score for the manual review queue (#122).
+// Never feeds dispatch eligibility — see workerRisk.js.
+mountWorkerRiskRoutes(app, requireAdmin, { getWorkerRisk });
 
 app.get('/admin/payers', requireAdmin, async (req, res) => {
   res.json({ payers: await listPayers(adminPage(req.query)) });
