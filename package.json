@@ -1,5 +1,6 @@
 {
   "name": "arbiter-backend",
+  "private": true,
   "version": "1.0.0",
   "description": "Arbiter backend service",
   "main": "src/index.js",
