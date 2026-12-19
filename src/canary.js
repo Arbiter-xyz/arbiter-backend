@@ -109,11 +109,28 @@ export function createSignerLock({
  * splitter can route to the primary and which a client retry will
  * (probabilistically) land on the primary anyway. A no-op on a primary.
  */
+function normalizeCanaryPath(path) {
+  if (!path || path === '/') return '/';
+  return path.replace(/\/+$/, '');
+}
+
+/** `:param` matches one segment; a trailing `/*` matches everything below it. */
+function canaryPathMatches(pattern, path) {
+  const p = normalizeCanaryPath(pattern);
+  if (p.endsWith('/*')) return path.startsWith(p.slice(0, -1));
+  const parts = p.split('/').filter(Boolean);
+  const segments = path.split('/').filter(Boolean);
+  return parts.length === segments.length && parts.every((part, i) => part.startsWith(':') || part === segments[i]);
+}
+
 export function createReadOnlyGate({ role, readPaths = [] }) {
-  const allowed = new Set(readPaths);
+  const allowed = readPaths.map(normalizeCanaryPath);
   return function readOnlyGate(req, res, next) {
     if (role !== 'canary') return next();
-    if ((req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') && allowed.has(req.path)) return next();
+    const path = normalizeCanaryPath(req.path);
+    const read = req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS';
+    // /metrics has its own token gate and the canary runbook scrapes it.
+    if (read && (path === '/metrics' || allowed.some((p) => canaryPathMatches(p, path)))) return next();
     res.set('Retry-After', '1');
     res.set('X-Arbiter-Instance-Role', 'canary');
     return res.status(503).json({ error: 'this instance is a read-only canary; retry against the primary' });
