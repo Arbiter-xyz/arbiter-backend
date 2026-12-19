@@ -46,13 +46,18 @@ export class MaintenanceWindowError extends Error {}
 // different instant depending on the host's TZ. Date.parse()'s other,
 // non-ISO formats ("Jan 1 2026 10:00", ...) are local-time too and are
 // refused for the same reason.
-const ISO_8601 = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2}))?$/i;
+const ISO_8601 = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:Z|[+-](?:\d{2}):?(?:\d{2}))?)?$/i;
 
 /** Accepts an ISO-8601 string (see ISO_8601) or epoch milliseconds; returns
  * ms or NaN. */
 function toMs(value) {
   if (typeof value === 'number') return value;
-  if (typeof value === 'string' && ISO_8601.test(value.trim())) return Date.parse(value.trim());
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (ISO_8601.test(trimmed)) {
+      return Date.parse(trimmed);
+    }
+  }
   return NaN;
 }
 

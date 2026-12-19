@@ -33,8 +33,8 @@ import { askMetered, getMeteredBalance, depositInstructions } from './metered.js
 import { getLeaderboard } from './leaderboard.js';
 import { getWorkerDashboard } from './workerAnalytics.js';
 import { getGamificationProfile, getXpLeaderboard, badgeCatalog } from './gamification.js';
-import { stroopsToUsdc, resolveTier, MAX_SURGE_MULTIPLIER } from './pricing.js';
-import { checkRateLimit, claudeBudgetSpent, claudeBudgetRemaining } from './rateLimit.js';
+import { stroopsToUsdc, resolveTier, MAX_SURGE_MULTIPLIER, parseStroops } from './pricing.js';
+import { checkRateLimit, claudeBudgetSpent, claudeBudgetRemaining, rateLimitKey } from './rateLimit.js';
 import { issueSandboxChallenge, startSandboxFulfillment } from './sandbox.js';
 import { requireAdmin } from './adminAuth.js';
 import {
@@ -241,7 +241,7 @@ function rateLimited(bucket, keyFn) {
     next();
   };
 }
-const byIp = (req) => req.ip;
+const byIp = (req) => rateLimitKey(req.ip);
 
 /** Bounded-concurrency map: runs at most `limit` tasks at once, preserving
  * input order in the result. Used for fan-outs that would otherwise issue
@@ -1035,7 +1035,8 @@ app.post('/sponsor/stake', rateLimited('sponsor', byIp), async (req, res) => {
     return res.status(400).json({ error: 'xdr, workerAddress, and amountStroops are required' });
   }
   try {
-    const result = await feeBumpStake(xdr, workerAddress, amountStroops);
+    const parsed = parseStroops(amountStroops, 'amountStroops');
+    const result = await feeBumpStake(xdr, workerAddress, parsed);
     res.json(result);
   } catch (err) {
     req.log.error({ err }, 'sponsor stake failed');
@@ -1049,16 +1050,17 @@ app.post('/sponsor/withdraw', rateLimited('sponsor', byIp), async (req, res) => 
     return res.status(400).json({ error: 'xdr, workerAddress, and amountStroops are required' });
   }
   try {
+    const parsed = parseStroops(amountStroops, 'amountStroops');
     // beneficiaryAddress is opt-in: present -> the worker signed a
     // withdraw_to() call routing the payout elsewhere; absent -> the
     // ordinary withdraw() call paying the worker's own address.
     const result = beneficiaryAddress
-      ? await feeBumpWithdrawTo(xdr, workerAddress, beneficiaryAddress, amountStroops)
-      : await feeBumpWithdraw(xdr, workerAddress, amountStroops);
+      ? await feeBumpWithdrawTo(xdr, workerAddress, beneficiaryAddress, parsed)
+      : await feeBumpWithdraw(xdr, workerAddress, parsed);
     // The relay only lands a transaction the worker signed that matches
     // this exact withdraw call, so a success here is a real withdrawal.
     await recordWorkerWithdrawal(workerAddress, {
-      amountStroops,
+      amountStroops: parsed.toString(),
       txHash: result.hash,
       beneficiaryAddress: beneficiaryAddress || null,
     }).catch((err) => req.log.error({ err }, 'failed to record withdrawal in earnings ledger'));
@@ -1079,7 +1081,8 @@ app.post('/sponsor/withdraw-balance', rateLimited('sponsor', byIp), async (req, 
     return res.status(400).json({ error: 'xdr, payerAddress, and amountStroops are required' });
   }
   try {
-    const result = await feeBumpWithdrawBalance(xdr, payerAddress, amountStroops);
+    const parsed = parseStroops(amountStroops, 'amountStroops');
+    const result = await feeBumpWithdrawBalance(xdr, payerAddress, parsed);
     res.json(result);
   } catch (err) {
     req.log.error({ err }, 'sponsor withdraw-balance failed');
@@ -1453,7 +1456,11 @@ app.get('/app/events', async (req, res) => {
   });
   res.flushHeaders();
 
-  registerWorker(workerId, res, categories);
+  try {
+    await registerWorker(workerId, res, categories);
+  } catch (err) {
+    req.log.warn({ err, workerId }, 'failed to register worker presence');
+  }
   // Shared-IP signal for collusion.js (stored only as an HMAC). Not awaited:
   // it's bookkeeping and must never delay the SSE handshake.
   recordWorkerIp(workerId, req.ip);

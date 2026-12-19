@@ -1,6 +1,6 @@
 import { store } from './store.js';
 import { config } from './config.js';
-import { checkRateLimit } from './rateLimit.js';
+import { checkRateLimit, rateLimitKey } from './rateLimit.js';
 import { screenAnswer } from './answerFilter.js';
 import { getPushEligibleWorkerIds, notifyWorker } from './push.js';
 import { getStakeOnChain, touchWorker } from './stellarClient.js';
@@ -292,7 +292,7 @@ function normalizeCategory(category) {
  * kills the trivial "open 500 tabs" version of quorum-stuffing.
  */
 export async function checkConnectionRateLimit(ip) {
-  return checkRateLimit(`sse:${ip}`, config.worker.rateLimitMaxConnections, config.worker.rateLimitWindowMs);
+  return checkRateLimit(`sse:${rateLimitKey(ip)}`, config.worker.rateLimitMaxConnections, config.worker.rateLimitWindowMs);
 }
 
 export async function registerWorker(workerId, res, categories = []) {
