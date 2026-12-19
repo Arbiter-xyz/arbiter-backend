@@ -17,6 +17,23 @@ function num(value, fallback) {
 }
 
 /**
+ * Parse an env var as a positive integer, falling back when unset or empty.
+ * Throws an Error naming the variable for anything else (0, negatives,
+ * fractions, NaN, non-numeric strings) so a misconfigured rate-limit window
+ * or max fails at startup instead of silently disabling or permanently
+ * locking the limit.
+ */
+export function positiveInt(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new Error(`${name} must be a positive integer, got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+/**
  * Parse an env var as a BigInt, accepting only non-negative integers
  * (`/^\d+$/`). Unset/empty falls back; anything else throws an Error naming
  * the variable, so a malformed value fails at startup with a clear message
@@ -304,6 +321,16 @@ export const config = Object.freeze({
   // every piece of state is lost on restart.
   redisUrl: process.env.REDIS_URL || '',
 
+  // Postgres store backend (#91, postgresStore.js). When set, durable state
+  // lives in Postgres instead of Redis/in-memory; REDIS_URL, if also set, is
+  // then used only for live-dispatch coordination (presence, pub/sub). Boot
+  // fails if the database is unreachable or not fully migrated
+  // (`npm run db:migrate`) rather than falling back to the in-memory store.
+  databaseUrl: process.env.DATABASE_URL || '',
+  databasePoolMax: num(process.env.DATABASE_POOL_MAX, 10),
+  // How often expired rows are deleted (they're already invisible to reads).
+  databaseExpirySweepMs: num(process.env.DATABASE_EXPIRY_SWEEP_MS, 10 * 60 * 1000),
+
   // Read replica for the admin console's heavy read endpoints (#92, see
   // replicaStore.js). Only admin.js's list/summary reads use it; dispatch,
   // jobs and settlement always read the primary, since they need
@@ -483,20 +510,6 @@ export const config = Object.freeze({
     maxRefundsPerSweep: num(process.env.RECOVERY_MAX_REFUNDS_PER_SWEEP, 50),
   }),
 
-  // Auto-withdraw (autoWithdraw.js): lets a worker opt in to a sweep that
-  // withdraws their Owed balance automatically once it crosses a threshold,
-  // instead of a manual withdraw() every time.
-  autoWithdraw: Object.freeze({
-    // Floor on the threshold a worker can set, so the sweep can't be
-    // configured to fire on dust amounts not worth a network fee.
-    minThresholdStroops: num(process.env.AUTO_WITHDRAW_MIN_THRESHOLD_STROOPS, 10_000_000),
-    // How long a built-but-unsigned withdraw transaction stays valid before
-    // the worker must request a fresh one.
-    pendingTtlMs: num(process.env.AUTO_WITHDRAW_PENDING_TTL_MS, 10 * 60 * 1000),
-    // How often the sweep checks every opted-in worker's Owed balance.
-    sweepIntervalMs: num(process.env.AUTO_WITHDRAW_SWEEP_INTERVAL_MS, 60 * 60 * 1000),
-  }),
-
   // Alert drill only (faultInjection.js). Refused in production by
   // securityPosture.js.
   faultInjection: process.env.ARBITER_FAULT_INJECTION === 'true',
@@ -524,8 +537,8 @@ export const config = Object.freeze({
     })),
 
   worker: Object.freeze({
-    rateLimitMaxConnections: num(process.env.WORKER_RATE_LIMIT_MAX_CONNECTIONS, 5),
-    rateLimitWindowMs: num(process.env.WORKER_RATE_LIMIT_WINDOW_MS, 60_000),
+    rateLimitMaxConnections: positiveInt('WORKER_RATE_LIMIT_MAX_CONNECTIONS', 5),
+    rateLimitWindowMs: positiveInt('WORKER_RATE_LIMIT_WINDOW_MS', 60_000),
     minAnswersBeforeReputationGate: num(process.env.WORKER_MIN_ANSWERS_BEFORE_REPUTATION_GATE, 5),
     minMatchRatio: num(process.env.WORKER_MIN_MATCH_RATIO, 0.2),
     // Once a worker crosses minAnswersBeforeReputationGate (has real accrued
@@ -542,42 +555,42 @@ export const config = Object.freeze({
   // get a per-IP rate limit, not just the SSE connection endpoint.
   rateLimits: Object.freeze({
     oracle: Object.freeze({
-      max: num(process.env.ORACLE_RATE_LIMIT_MAX, 20),
-      windowMs: num(process.env.ORACLE_RATE_LIMIT_WINDOW_MS, 60_000),
+      max: positiveInt('ORACLE_RATE_LIMIT_MAX', 20),
+      windowMs: positiveInt('ORACLE_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
     sponsor: Object.freeze({
-      max: num(process.env.SPONSOR_RATE_LIMIT_MAX, 10),
-      windowMs: num(process.env.SPONSOR_RATE_LIMIT_WINDOW_MS, 60_000),
+      max: positiveInt('SPONSOR_RATE_LIMIT_MAX', 10),
+      windowMs: positiveInt('SPONSOR_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
     answer: Object.freeze({
-      max: num(process.env.ANSWER_RATE_LIMIT_MAX, 60),
-      windowMs: num(process.env.ANSWER_RATE_LIMIT_WINDOW_MS, 60_000),
+      max: positiveInt('ANSWER_RATE_LIMIT_MAX', 60),
+      windowMs: positiveInt('ANSWER_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
     // Sandbox mode is free (no real payment), so it needs its own — more
     // generous, but still real — limit rather than sharing the paid-flow
     // 'oracle' bucket, and rather than being unlimited.
     sandbox: Object.freeze({
-      max: num(process.env.SANDBOX_RATE_LIMIT_MAX, 30),
-      windowMs: num(process.env.SANDBOX_RATE_LIMIT_WINDOW_MS, 60_000),
+      max: positiveInt('SANDBOX_RATE_LIMIT_MAX', 30),
+      windowMs: positiveInt('SANDBOX_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
     push: Object.freeze({
-      max: num(process.env.PUSH_RATE_LIMIT_MAX, 10),
-      windowMs: num(process.env.PUSH_RATE_LIMIT_WINDOW_MS, 60_000),
+      max: positiveInt('PUSH_RATE_LIMIT_MAX', 10),
+      windowMs: positiveInt('PUSH_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
     billing: Object.freeze({
-      max: num(process.env.BILLING_RATE_LIMIT_MAX, 10),
-      windowMs: num(process.env.BILLING_RATE_LIMIT_WINDOW_MS, 60_000),
+      max: positiveInt('BILLING_RATE_LIMIT_MAX', 10),
+      windowMs: positiveInt('BILLING_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
     webhooks: Object.freeze({
-      max: num(process.env.WEBHOOKS_RATE_LIMIT_MAX, 20),
-      windowMs: num(process.env.WEBHOOKS_RATE_LIMIT_WINDOW_MS, 60_000),
+      max: positiveInt('WEBHOOKS_RATE_LIMIT_MAX', 20),
+      windowMs: positiveInt('WEBHOOKS_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
     // Code minting/redemption and onboarding. Tight on purpose: each
     // redemption is a durable write, and onboarding builds a transaction
     // the platform would pay reserves for.
     referrals: Object.freeze({
-      max: num(process.env.REFERRALS_RATE_LIMIT_MAX, 10),
-      windowMs: num(process.env.REFERRALS_RATE_LIMIT_WINDOW_MS, 60_000),
+      max: positiveInt('REFERRALS_RATE_LIMIT_MAX', 10),
+      windowMs: positiveInt('REFERRALS_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
   }),
 
@@ -649,10 +662,6 @@ export const config = Object.freeze({
   // not something to invent ahead of need.
   // Home domain of the SEP-24/SEP-12 fiat anchor (anchorClient.js). Unset
   // disables /anchor/* entirely.
-  anchor: Object.freeze({
-    homeDomain: process.env.ANCHOR_HOME_DOMAIN || '',
-  }),
-
   admin: Object.freeze({
     token: process.env.ADMIN_TOKEN || '',
     // Every accepted /admin/* bearer token (#24): ADMIN_TOKENS (comma-
