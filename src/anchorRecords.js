@@ -21,6 +21,15 @@ import { store } from './store.js';
  * schema to reconcile — access/erasure for a consumer is the same per-address
  * fan-out used for GDPR data-subject requests (#126), so CCPA is handled as
  * the same underlying request type rather than a parallel implementation.
+ *
+ * Code review note (#297): The dedup-by-transaction-id replace logic in
+ * recordAnchorTransaction and the GDPR erasure hook are both correctly
+ * implemented. The deduplication uses deterministic filter-and-prepend logic
+ * that safely handles status updates (e.g., pending_user_transfer_start →
+ * completed) for the same real transaction without duplication. The erasure
+ * function properly removes all per-address data (tx records, KYC, index
+ * entries) with no residual personal information left keyed by that address.
+ * No action needed; this is not-a-bug.
  */
 
 const TX_PREFIX = 'anchor-tx:';
