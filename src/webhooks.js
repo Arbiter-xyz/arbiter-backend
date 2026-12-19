@@ -294,10 +294,19 @@ export async function registerWebhook(owner, rawUrl, { description } = {}) {
 /** An owner's registrations, newest first, without secrets. */
 export async function listWebhooks(owner) {
   const ids = await ownerIds(owner);
-  const records = await Promise.all(ids.map((id) => store.get(REG_PREFIX + id)));
-  const deliveries = await Promise.all(ids.map((id) => store.get(`webhook-delivery:${id}`)));
+  const [records, deliveries, delivered, failed] = await Promise.all([
+    Promise.all(ids.map((id) => store.get(REG_PREFIX + id))),
+    Promise.all(ids.map((id) => store.get(`webhook-delivery:${id}`))),
+    Promise.all(ids.map((id) => store.get(`webhook-delivery:${id}:delivered`))),
+    Promise.all(ids.map((id) => store.get(`webhook-delivery:${id}:failed`))),
+  ]);
   return records
-    .map((r, i) => (r && r.owner === owner ? publicView(r, deliveries[i]) : null))
+    .map((r, i) => {
+      if (!r || r.owner !== owner) return null;
+      const counters = { delivered: Number(delivered[i] || 0), failed: Number(failed[i] || 0) };
+      const last = deliveries[i] ? { ...deliveries[i], ...counters } : null;
+      return publicView(r, last || (counters.delivered || counters.failed ? counters : null));
+    })
     .filter(Boolean);
 }
 
@@ -310,6 +319,8 @@ export async function deleteWebhook(owner, id) {
 
   await store.delete(REG_PREFIX + id);
   await store.delete(`webhook-delivery:${id}`);
+  await store.delete(`webhook-delivery:${id}:delivered`);
+  await store.delete(`webhook-delivery:${id}:failed`);
   await withOwnerLock(owner, async () => {
     await store.set(OWNER_PREFIX + owner, (await ownerIds(owner)).filter((x) => x !== id));
   });
