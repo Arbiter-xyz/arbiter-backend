@@ -57,6 +57,7 @@ import { getAnchorConfig, isAnchorConfigured } from './anchorClient.js';
 import { recordAnchorTransaction, recordAnchorKyc } from './anchorRecords.js';
 import { resolveApiKey, extractApiKey, parseBearer } from './apiKeyAuth.js';
 import { parseConsensusRule } from './consensus.js';
+import { submitApiKeyQuestion } from './apiKeyAsk.js';
 import { getPrivatePool, addPoolWorkers, removePoolWorkers, PoolValidationError } from './privatePools.js';
 import {
   isBillingConfigured,
@@ -489,24 +490,20 @@ app.post('/oracle', refuseWhileDraining, rateLimited('oracle', byIp), async (req
       return res.status(402).json({ error: 'insufficient credit balance — top up via POST /billing/checkout' });
     }
 
-    try {
-      const result = await askMetered(config.billing.fiatPoolAddress, question, tier, category, {
-        ownerAccountId: apiKeyAccountId, // routes this customer's settlement webhooks
-        consensusRule: consensus.rule,
-        questionId: reservedQuestionId,
-      });
-      await settleReservation(apiKeyAccountId, maxStroops, Number(result.amountStroops), reservedQuestionId);
-      return res.status(202).json({ ...result, statusUrl: `/oracle/${result.jobId}` });
-    } catch (err) {
-      // Refund the reservation in full — this failure is the platform's
-      // pooled float running low, never the customer's fault, so it should
-      // never cost them credit. Never surfaced to the customer as "the
-      // platform is low on funds" — that's an operator concern (see the
-      // Treasury admin view), not something to leak externally.
-      await settleReservation(apiKeyAccountId, maxStroops, 0, reservedQuestionId);
-      req.log.error({ err, apiKeyAccountId }, 'fiat-pool charge failed — platform pooled balance may be low');
-      return res.status(503).json({ error: 'temporarily unable to process — try again shortly' });
-    }
+    const outcome = await submitApiKeyQuestion({
+      askMetered,
+      settleReservation,
+      log: req.log,
+      accountId: apiKeyAccountId,
+      maxStroops,
+      questionId: reservedQuestionId,
+      question,
+      tier,
+      category,
+      consensusRule: consensus.rule,
+      fiatPoolAddress: config.billing.fiatPoolAddress,
+    });
+    return res.status(outcome.status).json(outcome.body);
   }
 
   if (payerAddress) {
