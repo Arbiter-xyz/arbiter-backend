@@ -113,6 +113,8 @@ await fetch(`/payers/...?address=${address}&token=${encodeURIComponent(token)}`,
 
 A missing, expired, or invalid token results in `401`.
 
+For the metered `POST /oracle` path, send `payerAddress` and `token` in the body or query string; see [`oracle.md`](./oracle.md).
+
 ## Token lifetime
 
 Session tokens are valid for `WORKER_SESSION_TTL_MS` milliseconds, defaulting to **12 hours**. The `expiresAt` field returned by step 3 tells you exactly when the current token stops being accepted. When a token expires, repeat the challenge/sign/exchange flow to obtain a new one.
