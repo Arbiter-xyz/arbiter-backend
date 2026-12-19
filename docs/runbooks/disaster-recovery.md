@@ -8,6 +8,9 @@ backend record is a candidate for refund. The recovery sweep
 This runbook is referenced by `POST /admin/recovery/sweep` in `src/server.js`
 and by the header of `src/disasterRecovery.js`.
 
+See also: [Store Key Catalog](../architecture/store-keys.md) for which Redis
+keys are durable and must survive a failover.
+
 ## When the sweep runs automatically
 
 The sweep is chain-driven and runs on a schedule once the backend is back up
