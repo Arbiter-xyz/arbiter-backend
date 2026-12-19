@@ -232,6 +232,41 @@ function isProductionLike() {
   }
 }
 
+// Levels pino({ level }) accepts — anything else (e.g. 'verbose') makes the
+// logger module throw a cryptic pino error before any startup log runs (#731).
+export const LOG_LEVELS = Object.freeze(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']);
+export const LOG_FORMATS = Object.freeze(['json', 'pretty']);
+
+/**
+ * Normalize and validate LOG_LEVEL: lowercased, must be a pino level.
+ * Throws an Error naming the variable and the allowed values at config load,
+ * so a typo fails startup with an actionable message instead of deep inside
+ * pino. Unset/empty keeps the 'info' default.
+ */
+export function parseLogLevel(raw) {
+  if (raw === undefined || raw === '') return 'info';
+  const level = String(raw).trim().toLowerCase();
+  if (!LOG_LEVELS.includes(level)) {
+    throw new Error(`LOG_LEVEL must be one of ${LOG_LEVELS.join('|')}, got ${JSON.stringify(raw)}`);
+  }
+  return level;
+}
+
+/**
+ * Normalize and validate LOG_FORMAT: lowercased so `LOG_FORMAT=JSON` still
+ * produces machine-parseable JSON lines (a case-sensitive `=== 'json'` used
+ * to fall through to pino-pretty), and only json|pretty are accepted.
+ * Unset/empty keeps the caller's fallback.
+ */
+export function parseLogFormat(raw, fallback) {
+  if (raw === undefined || raw === '') return fallback;
+  const format = String(raw).trim().toLowerCase();
+  if (!LOG_FORMATS.includes(format)) {
+    throw new Error(`LOG_FORMAT must be one of ${LOG_FORMATS.join('|')}, got ${JSON.stringify(raw)}`);
+  }
+  return format;
+}
+
 export const config = Object.freeze({
   port: num(process.env.PORT, 4000),
   // Serve the built frontend (app/dist) from this process (#94). false when
@@ -469,9 +504,9 @@ export const config = Object.freeze({
   // Defaults to 'json' in production-like environments (NODE_ENV=production
   // or any productionSignals()) so a deployment that forgets LOG_FORMAT
   // still emits parseable logs; 'pretty' everywhere else. An explicit
-  // LOG_FORMAT always wins.
-  logFormat: process.env.LOG_FORMAT || (isProductionLike() ? 'json' : 'pretty'),
-  logLevel: process.env.LOG_LEVEL || 'info',
+  // LOG_FORMAT always wins (case-insensitively — see parseLogFormat).
+  logFormat: parseLogFormat(process.env.LOG_FORMAT, isProductionLike() ? 'json' : 'pretty'),
+  logLevel: parseLogLevel(process.env.LOG_LEVEL),
 
   // Prometheus scrape endpoint (metrics.js) and the probes behind its gauges
   // (healthProbes.js). METRICS_TOKEN unset = /metrics is open, which is the
