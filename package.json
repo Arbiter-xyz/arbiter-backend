@@ -10,6 +10,7 @@
     "lint": "eslint src scripts test",
     "check": "node --check src/index.js",
     "check:env": "node scripts/checkEnvExample.js",
+    "check:docs": "node scripts/check-doc-links.js",
     "boot-smoke-test": "node scripts/bootSmokeTest.js",
     "test": "node --test --test-timeout=60000 test/*.test.js"
   },
