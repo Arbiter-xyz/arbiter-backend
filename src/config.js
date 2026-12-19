@@ -662,5 +662,11 @@ export const config = Object.freeze({
       max: positiveInt('WEBHOOKS_RATE_LIMIT_MAX', 20),
       windowMs: positiveInt('WEBHOOKS_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
+    // #742: unauthenticated on-chain reads spend the same RPC quota as
+    // settlement, so they get their own per-IP bucket.
+    chainRead: Object.freeze({
+      max: positiveInt('CHAIN_READ_RATE_LIMIT_MAX', 30),
+      windowMs: positiveInt('CHAIN_READ_RATE_LIMIT_WINDOW_MS', 60_000),
+    }),
     // Code minting/redemption and onboarding. Tight on purpose: each
     // redemption is
