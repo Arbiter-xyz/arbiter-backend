@@ -10,6 +10,9 @@ Every step has a sign-off criterion: do not advance until it is met.
 It does **not** cover blue-green automation (#90) or giving the canary its own worker pool, which
 needs federated worker pools (#85) first. Until then a canary serves read-only traffic only.
 
+See [`docs/api/health-and-metrics.md`](../api/health-and-metrics.md) for the `/health`, `/stats`
+and `/metrics` contracts referenced below.
+
 ## Why a canary needs special handling
 
 Every `resolve()`/`refund()`/`charge()`/`touch()` is signed by the one platform key

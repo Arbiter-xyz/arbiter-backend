@@ -525,6 +525,114 @@ describe('POST /oracle rate limiting', () => {
     }
     assert.deepEqual(results, [402, 402, 402, 429, 429]);
   });
+
+  test('429 responses carry a Retry-After header within the bucket window', async () => {
+    // The bucket is already tripped by the previous test (same server process).
+    const res = await fetch(`${base}/oracle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: 'retry-after check' }),
+    });
+    assert.equal(res.status, 429);
+    const retryAfter = res.headers.get('retry-after');
+    assert.ok(retryAfter !== null, 'Retry-After header must be present on 429');
+    const seconds = Number(retryAfter);
+    assert.ok(Number.isInteger(seconds), `Retry-After must be an integer number of seconds, got ${retryAfter}`);
+    assert.ok(seconds >= 1, `Retry-After must be at least 1 second, got ${seconds}`);
+    assert.ok(seconds <= 60, `Retry-After must not exceed the 60s bucket window, got ${seconds}`);
+  });
+});
+
+describe('/app/events SSE connection limiter', () => {
+  let server;
+  let base;
+
+  before(async () => {
+    server = startServer({ SSE_MAX_CONNECTIONS: '1', SSE_RATE_LIMIT_WINDOW_MS: '60000' });
+    await server.ready;
+    base = `http://localhost:${server.port}`;
+  });
+
+  after(() => server.child.kill());
+
+  test('429 from the SSE limiter carries a Retry-After header within the bucket window', async () => {
+    // Hold one connection open to occupy the single allowed slot.
+    const controller = new AbortController();
+    const first = fetch(`${base}/app/events?worker=demo-worker-1`, { signal: controller.signal }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 200));
+
+    const res = await fetch(`${base}/app/events?worker=demo-worker-1`);
+    controller.abort();
+    await first;
+
+    assert.equal(res.status, 429);
+    const retryAfter = res.headers.get('retry-after');
+    assert.ok(retryAfter !== null, 'Retry-After header must be present on SSE 429');
+    const seconds = Number(retryAfter);
+    assert.ok(Number.isInteger(seconds), `Retry-After must be an integer number of seconds, got ${retryAfter}`);
+    assert.ok(seconds >= 1, `Retry-After must be at least 1 second, got ${seconds}`);
+    assert.ok(seconds <= 60, `Retry-After must not exceed the 60s bucket window, got ${seconds}`);
+  });
+});
+
+describe('/admin/recovery/sweep dryRun parsing', () => {
+  let server;
+  let base;
+  const adminToken = 'test-admin-token';
+
+  before(async () => {
+    server = startServer({ ADMIN_TOKEN: adminToken });
+    await server.ready;
+    base = `http://localhost:${server.port}`;
+  });
+
+  after(() => server.child.kill());
+
+  const sweep = (query = '', body) =>
+    fetch(`${base}/admin/recovery/sweep${query}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+
+  test('?dryRun=1 runs a dry run', async () => {
+    const res = await sweep('?dryRun=1');
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.dryRun, true);
+  });
+
+  test('?dryRun=True runs a dry run', async () => {
+    const res = await sweep('?dryRun=True');
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.dryRun, true);
+  });
+
+  test('JSON body { "dryRun": true } runs a dry run', async () => {
+    const res = await sweep('', { dryRun: true });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.dryRun, true);
+  });
+
+  test('an unrecognised dryRun value returns 400 without sweeping', async () => {
+    const res = await sweep('?dryRun=maybe');
+    assert.equal(res.status, 400);
+  });
+
+  test('a misspelled query key like dryrun returns 400 without sweeping', async () => {
+    const res = await sweep('?dryrun=true');
+    assert.equal(res.status, 400);
+  });
+
+  test('a live sweep without confirm=live returns 400', async () => {
+    const res = await sweep('?dryRun=false');
+    assert.equal(res.status, 400);
+  });
 });
 
 describe('/sponsor/* rate limiting', () => {
@@ -727,5 +835,180 @@ describe('private worker pool routes and consensusMode validation over real HTTP
     const body = await res.json();
     assert.equal(body.consensusMode, 'numeric-tolerance');
     assert.deepEqual(body.consensusTolerance, { percent: 1 });
+  });
+});
+
+describe('team question history fan-out is bounded and concurrency-capped (#727)', () => {
+  let server;
+  let base;
+
+  before(async () => {
+    server = startServer({
+      NETWORK_PASSPHRASE: 'Test SDF Network ; September 2015',
+      SESSION_RATE_LIMIT_MAX: '1000',
+      TEAMS_RATE_LIMIT_MAX: '1000',
+    });
+    await server.ready;
+    base = `http://localhost:${server.port}`;
+  });
+
+  after(() => server.child.kill());
+
+  async function getSession(keypair) {
+    const challengeRes = await fetch(`${base}/payers/${keypair.publicKey()}/session/challenge`, { method: 'POST' });
+    const { xdr } = await challengeRes.json();
+    const tx = new Transaction(xdr, 'Test SDF Network ; September 2015');
+    tx.sign(keypair);
+    const sessionRes = await fetch(`${base}/payers/${keypair.publicKey()}/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ signedXdr: tx.toXDR() }),
+    });
+    return (await sessionRes.json()).token;
+  }
+
+  test('GET /teams/:teamId/questions documents limit/before and returns a nextBefore cursor', async () => {
+    const owner = Keypair.random();
+    const token = await getSession(owner);
+    const createRes = await fetch(`${base}/teams`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token, name: 'bounded-fanout-team' }),
+    });
+    assert.equal(createRes.status, 200);
+    const { teamId } = await createRes.json();
+
+    const res = await fetch(`${base}/teams/${teamId}/questions?token=${encodeURIComponent(token)}&limit=10`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.ok(Array.isArray(body.questions));
+    assert.ok('nextBefore' in body, 'response must expose a nextBefore cursor');
+    assert.ok('limit' in body || 'pageSize' in body, 'response must document the effective limit');
+  });
+
+  test('store reads per request are bounded by the page size, not members x history', async () => {
+    const { createCountingStore } = await import('../src/store.js');
+    const store = createCountingStore();
+    // Seed a large team history directly in the store.
+    const teamId = 'team-bounded';
+    const members = Array.from({ length: 10 }, (_, i) => `G${'A'.repeat(55)}${i}`);
+    await store.set(`team:${teamId}`, JSON.stringify({ id: teamId, name: 't', members, createdAt: Date.now() }));
+    for (const member of members) {
+      const ids = Array.from({ length: 50 }, (_, i) => `${member}-q${i}`);
+      await store.set(`payer:${member}:questions`, JSON.stringify(ids));
+      for (const id of ids) {
+        await store.set(`job:${id}`, JSON.stringify({ id, status: 'settled', createdAt: Date.now() }));
+      }
+    }
+    store.resetCounts();
+    const { listTeamQuestions } = await import('../src/teams.js');
+    const page = await listTeamQuestions(store, teamId, { limit: 20 });
+    assert.ok(page.questions.length <= 20);
+    assert.ok(store.reads <= 20 + 10, `expected bounded reads, got ${store.reads}`);
+  });
+
+  test('job fetches are concurrency-capped (never more than 16 in flight)', async () => {
+    const { mapWithConcurrency } = await import('../src/admin.js');
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const items = Array.from({ length: 100 }, (_, i) => i);
+    await mapWithConcurrency(items, 16, async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight -= 1;
+    });
+    assert.ok(maxInFlight <= 16, `expected <= 16 concurrent, saw ${maxInFlight}`);
+  });
+});
+
+describe('teams rate-limit bucket returns 429 past its limit (#727)', () => {
+  let server;
+  let base;
+
+  before(async () => {
+    server = startServer({
+      NETWORK_PASSPHRASE: 'Test SDF Network ; September 2015',
+      SESSION_RATE_LIMIT_MAX: '1000',
+      TEAMS_RATE_LIMIT_MAX: '2',
+      TEAMS_RATE_LIMIT_WINDOW_MS: '60000',
+    });
+    await server.ready;
+    base = `http://localhost:${server.port}`;
+  });
+
+  after(() => server.child.kill());
+
+  test('GET /teams/:teamId/questions returns 429 past the teams bucket', async () => {
+    const results = [];
+    for (let i = 0; i < 4; i += 1) {
+      const res = await fetch(`${base}/teams/does-not-exist/questions`);
+      results.push(res.status);
+    }
+    assert.ok(results.includes(429), `expected a 429 in ${JSON.stringify(results)}`);
+    assert.equal(results[results.length - 1], 429);
+  });
+});
+
+describe('split rate-limit buckets let a normal session + settings flow pass (#729)', () => {
+  let server;
+  let base;
+
+  before(async () => {
+    server = startServer({
+      NETWORK_PASSPHRASE: 'Test SDF Network ; September 2015',
+      SESSION_RATE_LIMIT_MAX: '10',
+      PUSH_RATE_LIMIT_MAX: '10',
+      WORKER_SETTINGS_RATE_LIMIT_MAX: '10',
+      TEAMS_RATE_LIMIT_MAX: '10',
+      ANCHOR_RATE_LIMIT_MAX: '10',
+    });
+    await server.ready;
+    base = `http://localhost:${server.port}`;
+  });
+
+  after(() => server.child.kill());
+
+  test('challenge -> session -> push-subscribe -> auto-withdraw PUT -> tax-profile PUT from one IP never 429s', async () => {
+    const worker = Keypair.random();
+    const address = worker.publicKey();
+
+    const challengeRes = await fetch(`${base}/workers/${address}/session/challenge`, { method: 'POST' });
+    assert.equal(challengeRes.status, 200);
+    const { xdr } = await challengeRes.json();
+    const tx = new Transaction(xdr, 'Test SDF Network ; September 2015');
+    tx.sign(worker);
+
+    const sessionRes = await fetch(`${base}/workers/${address}/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ signedXdr: tx.toXDR() }),
+    });
+    assert.equal(sessionRes.status, 200);
+    const { token } = await sessionRes.json();
+
+    const subRes = await fetch(`${base}/workers/${address}/push-subscribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        subscription: { endpoint: 'https://push.example.com/fake', keys: { p256dh: 'x', auth: 'y' } },
+        token,
+      }),
+    });
+    assert.notEqual(subRes.status, 429);
+
+    const autoWithdrawRes = await fetch(`${base}/workers/${address}/auto-withdraw`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token, enabled: true }),
+    });
+    assert.notEqual(autoWithdrawRes.status, 429);
+
+    const taxRes = await fetch(`${base}/workers/${address}/tax-profile`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token, country: 'US' }),
+    });
+    assert.notEqual(taxRes.status, 429);
   });
 });
