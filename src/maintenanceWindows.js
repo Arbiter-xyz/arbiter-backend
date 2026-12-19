@@ -39,10 +39,20 @@ const EXPIRED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 export class MaintenanceWindowError extends Error {}
 
-/** Accepts an ISO-8601 string or epoch milliseconds; returns ms or NaN. */
+// ISO-8601 date (YYYY-MM-DD, which the spec reads as UTC midnight) or
+// date-time WITH an explicit offset. A date-time without `Z`/`±hh:mm` is
+// deliberately refused: Date.parse() reads it in the server's local
+// timezone, so the same admin request would schedule the pause at a
+// different instant depending on the host's TZ. Date.parse()'s other,
+// non-ISO formats ("Jan 1 2026 10:00", ...) are local-time too and are
+// refused for the same reason.
+const ISO_8601 = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2}))?$/i;
+
+/** Accepts an ISO-8601 string (see ISO_8601) or epoch milliseconds; returns
+ * ms or NaN. */
 function toMs(value) {
   if (typeof value === 'number') return value;
-  if (typeof value === 'string' && value.trim() !== '') return Date.parse(value);
+  if (typeof value === 'string' && ISO_8601.test(value.trim())) return Date.parse(value.trim());
   return NaN;
 }
 
@@ -58,7 +68,9 @@ export function parseWindowInput(input, now = Date.now()) {
   const start = toMs(startsAt);
   const end = toMs(endsAt);
   if (!Number.isFinite(start) || !Number.isFinite(end)) {
-    throw new MaintenanceWindowError('startsAt and endsAt are required (ISO-8601 strings or epoch milliseconds)');
+    throw new MaintenanceWindowError(
+      'startsAt and endsAt are required (ISO-8601 strings with a timezone offset, e.g. 2026-01-01T09:00:00Z, or epoch milliseconds)',
+    );
   }
   if (end <= start) throw new MaintenanceWindowError('endsAt must be after startsAt');
   if (end <= now) throw new MaintenanceWindowError('endsAt is already in the past');

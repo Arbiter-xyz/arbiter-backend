@@ -368,15 +368,47 @@ export class RedisStore {
   }
 }
 
+async function connectRedis() {
+  const { default: Redis } = await import('ioredis');
+  const client = new Redis(config.redisUrl, { lazyConnect: false });
+  await client.ping();
+  return client;
+}
+
 async function createStore() {
+  if (config.databaseUrl) {
+    // Fails closed (throws) — see createPostgresStore() for why this doesn't
+    // fall back to MemoryStore the way the Redis branch below does.
+    const { createPostgresStore } = await import('./postgresStore.js');
+    let coordinationClient = null;
+    if (config.redisUrl) {
+      try {
+        coordinationClient = await connectRedis();
+      } catch (err) {
+        logger.warn({ err }, 'Redis unavailable — live-dispatch coordination stays single-instance');
+      }
+    }
+    const pgStore = await createPostgresStore({
+      connectionString: config.databaseUrl,
+      max: config.databasePoolMax,
+      coordinationClient,
+    });
+    pgStore.startExpirySweep(config.databaseExpirySweepMs, (err) =>
+      logger.warn({ err }, 'postgres store expiry sweep failed'),
+    );
+    logger.info(
+      coordinationClient
+        ? 'Connected to Postgres store (Redis used for live-dispatch coordination)'
+        : 'Connected to Postgres store (no REDIS_URL — live dispatch is single-instance)',
+    );
+    return pgStore;
+  }
   if (!config.redisUrl) {
     logger.info('REDIS_URL not set — using in-memory store (single-instance only)');
     return new MemoryStore();
   }
   try {
-    const { default: Redis } = await import('ioredis');
-    const client = new Redis(config.redisUrl, { lazyConnect: false });
-    await client.ping();
+    const client = await connectRedis();
     logger.info('Connected to Redis store');
     return new RedisStore(client);
   } catch (err) {

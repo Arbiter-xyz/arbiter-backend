@@ -73,10 +73,16 @@ Listing responses share the shape:
 
 - **Auth:** `requireAdmin`
 - **Mutating:** No
-- **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: Transaction[], limit, offset }`
+- **Query:** `limit` (default `50`, max `200`), `offset` (default `0`), and
+  optional filters `payer`, `status`, `outcome`, `from` (inclusive), `to`
+  (exclusive) — times are epoch milliseconds or ISO-8601, on the job's
+  `createdAt`. Invalid filters return `400`.
+- **Response:** `{ total, transactions: Transaction[] }`
 
-Lists recent transactions via `listTransactions({ limit, offset })`.
+Lists recent transactions, newest first, via `listTransactions()`. With the
+Postgres store (`DATABASE_URL`) filters run as one indexed SQL query over every
+live job; with Redis or the in-memory store a filtered request scans the
+bounded job-id index (the most recent 5,000 jobs) in memory.
 
 ---
 
@@ -88,6 +94,29 @@ Lists recent transactions via `listTransactions({ limit, offset })`.
 - **Response:** `{ items: Worker[], limit, offset }`
 
 Lists registered workers.
+
+---
+
+### `GET /admin/workers/:address/risk`
+
+- **Auth:** `requireAdmin` (`503` when no admin token is configured, `401` on a
+  missing/wrong token)
+- **Mutating:** No
+- **Path params:** `address` — worker id (normally a Stellar address)
+- **Response:** `{ workerId, score, level, flagged, confidence, signals,
+  informationalOnly: true, computedAt }`; `404` if the backend has no recorded
+  outcome or session for the worker.
+
+Informational risk score (0–100) for the manual review queue, combining match
+ratio vs consensus, on-chain stake vs `WORKER_MIN_STAKE_STROOPS`, and answers
+per hour in the worker's current SSE session. `level` is `low` / `medium`
+(≥ 40) / `high` (≥ 70) / `insufficient_data`. A signal without a meaningful
+sample (fewer answers than the reputation gate, stake gate disabled, session
+under 10 minutes) is reported with `risk: null` and left out of the score;
+`confidence` is the share of signal weight that was scorable, and a worker is
+only `flagged` when it is `high` **and** `confidence ≥ 0.5`, so a new worker
+cannot be flagged on velocity alone. The score never affects dispatch
+eligibility. Backed by [`src/workerRisk.js`](../../src/workerRisk.js).
 
 ---
 
@@ -215,7 +244,12 @@ Lists scheduled maintenance windows. Backed by
 
 - **Auth:** `requireAdmin`
 - **Mutating:** **Yes** — creates a maintenance window.
-- **Body:** `{ startsAt, endsAt, reason? }` (ISO-8601 timestamps)
+- **Body:** `{ startsAt, endsAt, reason? }` — each timestamp is epoch
+  milliseconds or an ISO-8601 string with an explicit offset
+  (`2026-01-01T09:00:00Z`, `2026-01-01T10:00:00+01:00`) or a date
+  (`2026-01-01`, read as UTC midnight). A date-time without an offset is
+  rejected with `400`, since it would otherwise be read in the server's
+  local timezone.
 - **Response:** `{ window: MaintenanceWindow }` (the created window)
 
 Schedules a new maintenance window. Backed by
