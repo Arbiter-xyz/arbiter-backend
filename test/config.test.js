@@ -7,6 +7,7 @@ import {
   validateWebhookRetryPolicy,
   contractCompatibility,
   parseMinStakeStroops,
+  positiveInt,
 } from '../src/config.js';
 
 test('validateWebhookRetryPolicy returns the default policy when unset', () => {
@@ -67,5 +68,49 @@ test('config module load validates WORKER_MIN_STAKE_STROOPS', async () => {
   } finally {
     if (prev === undefined) delete process.env.WORKER_MIN_STAKE_STROOPS;
     else process.env.WORKER_MIN_STAKE_STROOPS = prev;
+  }
+});
+
+test('positiveInt returns the fallback when unset or empty', () => {
+  assert.equal(positiveInt('TEST_POSITIVE_INT', undefined, 42), 42);
+  assert.equal(positiveInt('TEST_POSITIVE_INT', '', 42), 42);
+});
+
+test('positiveInt accepts positive integers', () => {
+  assert.equal(positiveInt('TEST_POSITIVE_INT', '1', 42), 1);
+  assert.equal(positiveInt('TEST_POSITIVE_INT', '60000', 42), 60000);
+});
+
+test('positiveInt rejects zero, negatives, non-integers, and NaN naming the variable', () => {
+  for (const bad of ['0', '-1', '1.5', 'abc', 'NaN']) {
+    assert.throws(
+      () => positiveInt('TEST_POSITIVE_INT', bad, 42),
+      (err) => err instanceof Error && /TEST_POSITIVE_INT/.test(err.message),
+      `expected error naming TEST_POSITIVE_INT for ${JSON.stringify(bad)}`,
+    );
+  }
+});
+
+test('config module load rejects invalid rate-limit env vars naming the variable', async () => {
+  const cases = [
+    ['ORACLE_RATE_LIMIT_WINDOW_MS', '0'],
+    ['ORACLE_RATE_LIMIT_WINDOW_MS', '-1'],
+    ['ORACLE_RATE_LIMIT_WINDOW_MS', '1.5'],
+    ['ORACLE_RATE_LIMIT_MAX', '0'],
+    ['WORKER_RATE_LIMIT_WINDOW_MS', '0'],
+  ];
+  for (const [name, value] of cases) {
+    const prev = process.env[name];
+    try {
+      process.env[name] = value;
+      await assert.rejects(
+        import(`../src/config.js?bad=${name}=${value}&t=${Date.now()}`),
+        (err) => err instanceof Error && new RegExp(name).test(err.message),
+        `expected error naming ${name} for ${JSON.stringify(value)}`,
+      );
+    } finally {
+      if (prev === undefined) delete process.env[name];
+      else process.env[name] = prev;
+    }
   }
 });

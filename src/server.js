@@ -47,7 +47,11 @@ import {
   listAnchorKyc,
   listReferralEarnings,
   getReadReplicaStatus,
+  getWorkerRisk,
+  parseTransactionFilters,
+  AdminQueryError,
 } from './admin.js';
+import { mountWorkerRiskRoutes } from './workerRisk.js';
 import { listPaymentReversals } from './paymentReversals.js';
 import { getAnchorConfig, isAnchorConfigured } from './anchorClient.js';
 import { recordAnchorTransaction, recordAnchorKyc } from './anchorRecords.js';
@@ -220,8 +224,18 @@ app.use(express.json());
 function rateLimited(bucket, keyFn) {
   return async (req, res, next) => {
     const { max, windowMs } = config.rateLimits[bucket];
-    const allowed = await checkRateLimit(`${bucket}:${keyFn(req)}`, max, windowMs);
+    const result = await checkRateLimit(`${bucket}:${keyFn(req)}`, max, windowMs);
+    const allowed = typeof result === 'object' && result !== null ? result.allowed : Boolean(result);
     if (!allowed) {
+      const retryAfterMs = typeof result === 'object' && result !== null ? result.retryAfterMs : undefined;
+      const windowSeconds = Math.max(1, Math.ceil(windowMs / 1000));
+      const retryAfterSeconds = Math.min(
+        windowSeconds,
+        Math.max(1, Math.ceil((Number(retryAfterMs) || windowMs) / 1000)),
+      );
+      res.set('Retry-After', String(retryAfterSeconds));
+      res.set('RateLimit-Limit', String(max));
+      res.set('RateLimit-Remaining', '0');
       return res.status(429).json({ error: `rate limit exceeded for ${bucket}, try again shortly` });
     }
     next();
@@ -1411,8 +1425,17 @@ app.get('/app/events', async (req, res) => {
     return res.status(401).json({ error: 'a valid session token for this address is required — see POST /workers/:address/session' });
   }
 
-  const allowed = await checkConnectionRateLimit(req.ip);
+  const connLimit = await checkConnectionRateLimit(req.ip);
+  const allowed = typeof connLimit === 'object' && connLimit !== null ? connLimit.allowed : Boolean(connLimit);
   if (!allowed) {
+    const retryAfterMs = typeof connLimit === 'object' && connLimit !== null ? connLimit.retryAfterMs : undefined;
+    const windowMs = config.rateLimits?.sse?.windowMs ?? 60_000;
+    const windowSeconds = Math.max(1, Math.ceil(windowMs / 1000));
+    const retryAfterSeconds = Math.min(
+      windowSeconds,
+      Math.max(1, Math.ceil((Number(retryAfterMs) || windowMs) / 1000)),
+    );
+    res.set('Retry-After', String(retryAfterSeconds));
     return res.status(429).json({ error: 'too many worker connections from this address, try again shortly' });
   }
 
@@ -1472,10 +1495,19 @@ app.post('/app/answer', rateLimited('answer', byIp), async (req, res) => {
 // access control.
 // ---------------------------------------------------------------------
 
+// Optional filters (#91): ?payer=&status=&outcome=&from=&to= (from
+// inclusive, to exclusive; epoch ms or ISO-8601). See listTransactions().
 app.get('/admin/transactions', requireAdmin, async (req, res) => {
   const limit = Math.min(Number(req.query.limit) || 50, 200);
   const offset = Number(req.query.offset) || 0;
-  res.json(await listTransactions({ limit, offset }));
+  let filters;
+  try {
+    filters = parseTransactionFilters(req.query);
+  } catch (err) {
+    if (err instanceof AdminQueryError) return res.status(400).json({ error: err.message });
+    throw err;
+  }
+  res.json(await listTransactions({ limit, offset, ...filters }));
 });
 
 function adminPage(query) {
@@ -1485,6 +1517,10 @@ function adminPage(query) {
 app.get('/admin/workers', requireAdmin, async (req, res) => {
   res.json({ workers: await listWorkers(adminPage(req.query)) });
 });
+
+// Informational per-worker risk score for the manual review queue (#122).
+// Never feeds dispatch eligibility — see workerRisk.js.
+mountWorkerRiskRoutes(app, requireAdmin, { getWorkerRisk });
 
 app.get('/admin/payers', requireAdmin, async (req, res) => {
   res.json({ payers: await listPayers(adminPage(req.query)) });
@@ -1621,10 +1657,59 @@ app.post('/anchor/report', rateLimited('anchor', byIp), async (req, res) => {
 if (faultInjector) mountFaultRoutes(app, faultInjector, requireAdmin);
 
 // Runs the chain-driven recovery sweep on demand (disasterRecovery.js;
-// docs/runbooks/disaster-recovery.md). `?dryRun=true` classifies every
-// on-chain Pending question without refunding anything.
+// docs/runbooks/disaster-recovery.md). `?dryRun=true` (or 1/yes) classifies
+// every on-chain Pending question without refunding anything. A live sweep
+// additionally requires `confirm=live` so the destructive path is the one
+// that needs exact spelling.
+const RECOVERY_SWEEP_QUERY_KEYS = new Set(['dryRun', 'confirm']);
+const RECOVERY_SWEEP_BODY_KEYS = new Set(['dryRun', 'confirm']);
+
+function parseRecoverySweepFlags(req) {
+  const query = req.query || {};
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+
+  for (const key of Object.keys(query)) {
+    if (!RECOVERY_SWEEP_QUERY_KEYS.has(key)) {
+      return { error: `unknown query parameter: ${key}` };
+    }
+  }
+  for (const key of Object.keys(body)) {
+    if (!RECOVERY_SWEEP_BODY_KEYS.has(key)) {
+      return { error: `unknown body field: ${key}` };
+    }
+  }
+
+  const rawDryRun = query.dryRun !== undefined ? query.dryRun : body.dryRun;
+  const rawConfirm = query.confirm !== undefined ? query.confirm : body.confirm;
+
+  let dryRun = false;
+  if (rawDryRun !== undefined) {
+    if (typeof rawDryRun !== 'string' && typeof rawDryRun !== 'boolean' && typeof rawDryRun !== 'number') {
+      return { error: 'dryRun must be true/1/yes or false/0/no' };
+    }
+    const normalized = String(rawDryRun).trim().toLowerCase();
+    if (normalized === 'true' || normalized === '1' || normalized === 'yes') {
+      dryRun = true;
+    } else if (normalized === 'false' || normalized === '0' || normalized === 'no') {
+      dryRun = false;
+    } else {
+      return { error: 'dryRun must be true/1/yes or false/0/no' };
+    }
+  }
+
+  if (!dryRun) {
+    if (typeof rawConfirm !== 'string' || rawConfirm !== 'live') {
+      return { error: 'a live sweep requires confirm=live' };
+    }
+  }
+
+  return { dryRun };
+}
+
 app.post('/admin/recovery/sweep', requireAdmin, async (req, res) => {
-  const dryRun = req.query.dryRun === 'true';
+  const parsed = parseRecoverySweepFlags(req);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  const { dryRun } = parsed;
   try {
     const report = await runRecoverySweep({
       store,

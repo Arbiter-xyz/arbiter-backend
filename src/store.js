@@ -95,6 +95,48 @@ class MemoryStore {
     return true;
   }
 
+  /** Atomic set-add — the earnings index primitive (#745): concurrent
+   * settlements for different questions each SADD their worker/year into the
+   * same index without a read-modify-write race. Returns the number of
+   * newly added members, matching Redis SADD. No `await` between the read
+   * and the write, same run-to-completion discipline as incr(). */
+  async sadd(key, member) {
+    const entry = this.map.get(key);
+    const now = Date.now();
+    const alive = Boolean(entry && (!entry.expiresAt || entry.expiresAt >= now));
+    const set = alive ? entry.value : new Set();
+    const had = set.has(member);
+    set.add(member);
+    this.map.set(key, { value: set, expiresAt: alive ? entry.expiresAt : null });
+    return had ? 0 : 1;
+  }
+
+  /** Returns all members of a set as an array, matching Redis SMEMBERS. */
+  async smembers(key) {
+    const entry = this.map.get(key);
+    if (!entry) return [];
+    if (entry.expiresAt && entry.expiresAt < Date.now()) {
+      this.map.delete(key);
+      return [];
+    }
+    return [...entry.value];
+  }
+
+  /** Remaining TTL in milliseconds, matching Redis PTTL semantics: -2 when
+   * the key does not exist, -1 when it exists with no expiry, otherwise the
+   * remaining milliseconds. Used by rateLimit.js to compute Retry-After. */
+  async pttl(key) {
+    const entry = this.map.get(key);
+    if (!entry) return -2;
+    const now = Date.now();
+    if (entry.expiresAt && entry.expiresAt < now) {
+      this.map.delete(key);
+      return -2;
+    }
+    if (!entry.expiresAt) return -1;
+    return entry.expiresAt - now;
+  }
+
   /** A hash living under one KV key, dedup'd per field — the answer-
    * collection primitive: many workers (fields) racing to write into one
    * question's (key's) hash, each exactly once. TTL is set only on the
@@ -282,6 +324,21 @@ export class RedisStore {
     return result === 'OK';
   }
 
+  // SADD is atomic and returns how many members were newly added, so
+  // concurrent settlements can't lose an index entry (#745).
+  async sadd(key, member) {
+    return this.client.sadd(key, member);
+  }
+
+  async smembers(key) {
+    return this.client.smembers(key);
+  }
+
+  // PTTL semantics: -2 missing key, -1 no expiry, else remaining ms.
+  async pttl(key) {
+    return this.client.pttl(key);
+  }
+
   async hsetnx(key, field, value, ttlMs) {
     const wasSet = await this.client.hsetnx(key, field, JSON.stringify(value));
     if (wasSet === 1 && ttlMs) await this.client.pexpire(key, ttlMs);
@@ -368,15 +425,47 @@ export class RedisStore {
   }
 }
 
+async function connectRedis() {
+  const { default: Redis } = await import('ioredis');
+  const client = new Redis(config.redisUrl, { lazyConnect: false });
+  await client.ping();
+  return client;
+}
+
 async function createStore() {
+  if (config.databaseUrl) {
+    // Fails closed (throws) — see createPostgresStore() for why this doesn't
+    // fall back to MemoryStore the way the Redis branch below does.
+    const { createPostgresStore } = await import('./postgresStore.js');
+    let coordinationClient = null;
+    if (config.redisUrl) {
+      try {
+        coordinationClient = await connectRedis();
+      } catch (err) {
+        logger.warn({ err }, 'Redis unavailable — live-dispatch coordination stays single-instance');
+      }
+    }
+    const pgStore = await createPostgresStore({
+      connectionString: config.databaseUrl,
+      max: config.databasePoolMax,
+      coordinationClient,
+    });
+    pgStore.startExpirySweep(config.databaseExpirySweepMs, (err) =>
+      logger.warn({ err }, 'postgres store expiry sweep failed'),
+    );
+    logger.info(
+      coordinationClient
+        ? 'Connected to Postgres store (Redis used for live-dispatch coordination)'
+        : 'Connected to Postgres store (no REDIS_URL — live dispatch is single-instance)',
+    );
+    return pgStore;
+  }
   if (!config.redisUrl) {
     logger.info('REDIS_URL not set — using in-memory store (single-instance only)');
     return new MemoryStore();
   }
   try {
-    const { default: Redis } = await import('ioredis');
-    const client = new Redis(config.redisUrl, { lazyConnect: false });
-    await client.ping();
+    const client = await connectRedis();
     logger.info('Connected to Redis store');
     return new RedisStore(client);
   } catch (err) {

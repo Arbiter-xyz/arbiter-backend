@@ -10,8 +10,23 @@ import { store } from './store.js';
  * unbounded state (POST /oracle stashes a new pending question per call).
  */
 export async function checkRateLimit(key, max, windowMs) {
-  const count = await store.incr(`ratelimit:${key}`, windowMs);
-  return count <= max;
+  const storeKey = `ratelimit:${key}`;
+  const count = await store.incr(storeKey, windowMs);
+  if (count <= max) return { allowed: true, retryAfterMs: 0 };
+
+  // The fixed window's remaining TTL tells clients exactly how long to wait
+  // before retrying, so they don't hammer the bucket while it's still tripped.
+  let retryAfterMs = windowMs;
+  try {
+    const pttl = await store.pttl(storeKey);
+    if (Number.isFinite(pttl) && pttl > 0) retryAfterMs = pttl;
+  } catch {
+    // Fall back to the full window when the TTL can't be read.
+  }
+  if (!Number.isFinite(retryAfterMs) || retryAfterMs <= 0) retryAfterMs = windowMs;
+  retryAfterMs = Math.min(retryAfterMs, windowMs);
+
+  return { allowed: false, retryAfterMs };
 }
 
 /**
