@@ -1,6 +1,6 @@
 'use strict';
 
-const { extractContractCall, verifyPayout } = require('../src/provenanceVerify');
+import { extractContractCall, verifyPayout } from '../src/provenanceVerify.js';
 
 describe('/oracle/:jobId/provenance/verify error redaction', () => {
   afterEach(() => {

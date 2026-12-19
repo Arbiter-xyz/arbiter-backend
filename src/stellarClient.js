@@ -466,7 +466,7 @@ export async function buildWorkerWithdrawTx(workerAddress, amountStroops, benefi
     ? contract.call('withdraw_to', addressArg(workerAddress), addressArg(beneficiaryAddress), i128Arg(amountStroops))
     : contract.call('withdraw', addressArg(workerAddress), i128Arg(amountStroops));
 
-  const tx = new TransactionBuilder(account, { fee: '1000000', networkPassphrase: config.networkPassphrase })
+  const tx = new TransactionBuilder(account, { fee: config.adminTxFeeStroops, networkPassphrase: config.networkPassphrase })
     .addOperation(op)
     .setTimeout(timeoutSeconds)
     .build();

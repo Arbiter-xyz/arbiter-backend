@@ -31,7 +31,6 @@ import { isLoopbackHost } from './securityPosture.js';
  * accumulated in a running total (recordInvoiceUsage) that is never
  * decremented by consumption, so a periodic report can be built from it.
  */
-const STRIPE_RETRY_OPTS = { attempts: 2, timeoutMs: 8000, label: 'stripe.checkout.sessions.create' };
 
 let stripeClient = null;
 function getStripe() {
