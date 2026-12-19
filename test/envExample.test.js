@@ -37,3 +37,17 @@ test('diffEnv reports missing and stale variables', () => {
     stale: ['STELLAR_NETWORK'],
   });
 });
+
+test('.env.example documents the dedicated rate-limit buckets (session, teams, workerSettings, anchor, push)', () => {
+  const { documented } = parseEnvExample(
+    spawnSync(process.execPath, ['-e', `process.stdout.write(require('node:fs').readFileSync(${JSON.stringify(path.join(ROOT, '.env.example'))}, 'utf8'))`], { encoding: 'utf8' }).stdout,
+  );
+  const buckets = ['push', 'session', 'teams', 'workerSettings', 'anchor'];
+  for (const bucket of buckets) {
+    const prefix = bucket.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase();
+    for (const suffix of ['RATE_LIMIT_MAX', 'RATE_LIMIT_WINDOW_MS']) {
+      const name = `${prefix}_${suffix}`;
+      assert.ok(documented.has(name), `.env.example should document ${name}`);
+    }
+  }
+});

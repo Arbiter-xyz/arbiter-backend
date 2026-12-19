@@ -114,26 +114,11 @@ function issueSessionToken(address) {
  * contract; the exact-boundary and just-past-boundary cases are covered
  * by tests in test/workerAuth.test.js.
  *
- * Reads the resolved `config.session.secrets` array (produced by
- * config.js calling sessionSecrets()) when present, falling back to the
- * individual fields so the grace window works regardless of which shape
- * the config exposes.
+ * Delegates to `config.session.secrets`, which is the single
+ * implementation of the grace-window arithmetic (computed per call).
  */
-export function acceptedSessionSecrets(now = Date.now()) {
-  if (now === undefined && Array.isArray(config.session.secrets)) {
-    return config.session.secrets;
-  }
-  const secrets = [config.session.secret];
-  const previous = config.session.previousSecret;
-  const graceMs = config.session.rotationGraceMs;
-  const rotatedAt = config.session.rotatedAt;
-
-  if (previous && previous !== config.session.secret && graceMs > 0) {
-    const deadline = (typeof rotatedAt === 'number' ? rotatedAt : 0) + graceMs;
-    if (now <= deadline) secrets.push(previous);
-  }
-
-  return secrets;
+export function acceptedSessionSecrets() {
+  return config.session.secrets;
 }
 
 /** Constant-time MAC comparison so this can't leak timing information
