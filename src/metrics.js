@@ -259,3 +259,24 @@ export function metricsHandler({ token = '' } = {}) {
     res.end(await registry.metrics());
   };
 }
+
+/** Records an admin-signed contract call's outcome. */
+export function recordAdminInvocation(method, ok) {
+  adminInvocationsTotal.inc({ method, result: ok ? 'ok' : 'error' });
+}
+
+/** Folds a job scan (see healthProbes.js) into the in-flight gauges. */
+export function recordJobScan(jobs, now = Date.now()) {
+  const byStatus = new Map();
+  let oldestCreatedAt = null;
+  for (const job of jobs) {
+    if (!job || job.status === 'settled') continue;
+    byStatus.set(job.status, (byStatus.get(job.status) || 0) + 1);
+    if (oldestCreatedAt === null || job.createdAt < oldestCreatedAt) oldestCreatedAt = job.createdAt;
+  }
+  // Reset every known status to 0 before rebuilding, so a status that drained
+  // since the last scan doesn't leave a stale non-zero series behind.
+  jobsInflight.reset();
+  for (const [status, count] of byStatus) jobsInflight.set({ status }, count);
+  oldestInflightJobAge.set(oldestCreatedAt === null ? 0 : ms(now - oldestCreatedAt));
+}

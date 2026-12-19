@@ -10,8 +10,23 @@ import { store } from './store.js';
  * unbounded state (POST /oracle stashes a new pending question per call).
  */
 export async function checkRateLimit(key, max, windowMs) {
-  const count = await store.incr(`ratelimit:${key}`, windowMs);
-  return count <= max;
+  const storeKey = `ratelimit:${key}`;
+  const count = await store.incr(storeKey, windowMs);
+  if (count <= max) return { allowed: true, retryAfterMs: 0 };
+
+  // The fixed window's remaining TTL tells clients exactly how long to wait
+  // before retrying, so they don't hammer the bucket while it's still tripped.
+  let retryAfterMs = windowMs;
+  try {
+    const pttl = await store.pttl(storeKey);
+    if (Number.isFinite(pttl) && pttl > 0) retryAfterMs = pttl;
+  } catch {
+    // Fall back to the full window when the TTL can't be read.
+  }
+  if (!Number.isFinite(retryAfterMs) || retryAfterMs <= 0) retryAfterMs = windowMs;
+  retryAfterMs = Math.min(retryAfterMs, windowMs);
+
+  return { allowed: false, retryAfterMs };
 }
 
 /**
@@ -134,4 +149,32 @@ export async function claudeBudgetSpent() {
 export async function claudeBudgetRemaining() {
   const remaining = budgetCents() - (await claudeBudgetSpent());
   return remaining > 0 ? remaining : 0;
+}
+
+/**
+ * Run `fn` over `items` with at most `limit` in-flight promises at a time.
+ *
+ * Used to bound fan-out store reads (e.g. the team/payer question history
+ * routes) so a single request can never issue thousands of concurrent GETs.
+ * Results are returned in input order; the first rejection aborts the batch.
+ */
+export async function mapWithConcurrency(items, limit, fn) {
+  const list = Array.from(items ?? []);
+  const max = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 1;
+  const results = new Array(list.length);
+  let next = 0;
+
+  async function worker() {
+    while (true) {
+      const index = next++;
+      if (index >= list.length) return;
+      results[index] = await fn(list[index], index);
+    }
+  }
+
+  const workers = [];
+  const count = Math.min(max, list.length);
+  for (let i = 0; i < count; i++) workers.push(worker());
+  await Promise.all(workers);
+  return results;
 }

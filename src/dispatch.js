@@ -164,6 +164,7 @@ function handleAnswer(questionId, workerId, answer, traceparent) {
         return false;
       }
       collector.submissions.set(workerId, answer);
+      countSessionAnswer(workerId);
       span.setAttribute('dispatch.answer_accepted', true);
       span.setAttribute('dispatch.submissions', collector.submissions.size);
       if (collector.submissions.size >= collector.quorumSize) {
@@ -296,8 +297,52 @@ export async function checkConnectionRateLimit(ip) {
 
 export async function registerWorker(workerId, res, categories = []) {
   const normalized = categories.map(normalizeCategory);
-  workers.set(workerId, { res, categories: new Set(normalized), connectedAt: Date.now() });
+  const connectedAt = Date.now();
+  workers.set(workerId, { res, categories: new Set(normalized), connectedAt });
   await writePresence(workerId, normalized);
+  await startWorkerSession(workerId, connectedAt);
+}
+
+// Answer-velocity bookkeeping for the admin risk score (#122, see
+// workerRisk.js). Lives in the shared store rather than the `workers` Map
+// because the answer lands on whichever instance owns the question's
+// collector, not necessarily the one holding the worker's socket — and the
+// presence record's connectedAt can't be reused, since writePresence()
+// rewrites it on every heartbeat. Purely observational: nothing here feeds
+// isEligible() or routing, and every failure is logged and swallowed so it
+// can never delay or fail a connection or an answer.
+const SESSION_PREFIX = 'worker-session:';
+const SESSION_ANSWERS_PREFIX = 'worker-session-answers:';
+// Bounds a session record left behind by a worker that never reconnects.
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+async function startWorkerSession(workerId, connectedAt) {
+  try {
+    await store.set(SESSION_PREFIX + workerId, { connectedAt }, SESSION_TTL_MS);
+    await store.delete(SESSION_ANSWERS_PREFIX + workerId);
+  } catch (err) {
+    logger.warn({ err, workerId }, 'failed to record worker session start');
+  }
+}
+
+function countSessionAnswer(workerId) {
+  Promise.resolve()
+    .then(() => store.incr(SESSION_ANSWERS_PREFIX + workerId, SESSION_TTL_MS))
+    .catch((err) => logger.warn({ err, workerId }, 'failed to count session answer'));
+}
+
+/**
+ * The worker's most recent SSE session as recorded at connect time:
+ * `{ connectedAt, answers }` (answers accepted since connecting), or null if
+ * none is on record. Reads the shared store, so it's correct whichever
+ * instance the worker is connected to. Still populated after a disconnect
+ * until SESSION_TTL_MS passes or the worker reconnects.
+ */
+export async function getWorkerSession(workerId, readStore = store) {
+  const session = await readStore.get(SESSION_PREFIX + workerId);
+  if (!session || !Number.isFinite(session.connectedAt)) return null;
+  const answers = Number(await readStore.get(SESSION_ANSWERS_PREFIX + workerId)) || 0;
+  return { connectedAt: session.connectedAt, answers };
 }
 
 /**

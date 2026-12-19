@@ -528,6 +528,114 @@ describe('POST /oracle rate limiting', () => {
     }
     assert.deepEqual(results, [402, 402, 402, 429, 429]);
   });
+
+  test('429 responses carry a Retry-After header within the bucket window', async () => {
+    // The bucket is already tripped by the previous test (same server process).
+    const res = await fetch(`${base}/oracle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: 'retry-after check' }),
+    });
+    assert.equal(res.status, 429);
+    const retryAfter = res.headers.get('retry-after');
+    assert.ok(retryAfter !== null, 'Retry-After header must be present on 429');
+    const seconds = Number(retryAfter);
+    assert.ok(Number.isInteger(seconds), `Retry-After must be an integer number of seconds, got ${retryAfter}`);
+    assert.ok(seconds >= 1, `Retry-After must be at least 1 second, got ${seconds}`);
+    assert.ok(seconds <= 60, `Retry-After must not exceed the 60s bucket window, got ${seconds}`);
+  });
+});
+
+describe('/app/events SSE connection limiter', () => {
+  let server;
+  let base;
+
+  before(async () => {
+    server = startServer({ SSE_MAX_CONNECTIONS: '1', SSE_RATE_LIMIT_WINDOW_MS: '60000' });
+    await server.ready;
+    base = `http://localhost:${server.port}`;
+  });
+
+  after(() => server.child.kill());
+
+  test('429 from the SSE limiter carries a Retry-After header within the bucket window', async () => {
+    // Hold one connection open to occupy the single allowed slot.
+    const controller = new AbortController();
+    const first = fetch(`${base}/app/events?worker=demo-worker-1`, { signal: controller.signal }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 200));
+
+    const res = await fetch(`${base}/app/events?worker=demo-worker-1`);
+    controller.abort();
+    await first;
+
+    assert.equal(res.status, 429);
+    const retryAfter = res.headers.get('retry-after');
+    assert.ok(retryAfter !== null, 'Retry-After header must be present on SSE 429');
+    const seconds = Number(retryAfter);
+    assert.ok(Number.isInteger(seconds), `Retry-After must be an integer number of seconds, got ${retryAfter}`);
+    assert.ok(seconds >= 1, `Retry-After must be at least 1 second, got ${seconds}`);
+    assert.ok(seconds <= 60, `Retry-After must not exceed the 60s bucket window, got ${seconds}`);
+  });
+});
+
+describe('/admin/recovery/sweep dryRun parsing', () => {
+  let server;
+  let base;
+  const adminToken = 'test-admin-token';
+
+  before(async () => {
+    server = startServer({ ADMIN_TOKEN: adminToken });
+    await server.ready;
+    base = `http://localhost:${server.port}`;
+  });
+
+  after(() => server.child.kill());
+
+  const sweep = (query = '', body) =>
+    fetch(`${base}/admin/recovery/sweep${query}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+
+  test('?dryRun=1 runs a dry run', async () => {
+    const res = await sweep('?dryRun=1');
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.dryRun, true);
+  });
+
+  test('?dryRun=True runs a dry run', async () => {
+    const res = await sweep('?dryRun=True');
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.dryRun, true);
+  });
+
+  test('JSON body { "dryRun": true } runs a dry run', async () => {
+    const res = await sweep('', { dryRun: true });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.dryRun, true);
+  });
+
+  test('an unrecognised dryRun value returns 400 without sweeping', async () => {
+    const res = await sweep('?dryRun=maybe');
+    assert.equal(res.status, 400);
+  });
+
+  test('a misspelled query key like dryrun returns 400 without sweeping', async () => {
+    const res = await sweep('?dryrun=true');
+    assert.equal(res.status, 400);
+  });
+
+  test('a live sweep without confirm=live returns 400', async () => {
+    const res = await sweep('?dryRun=false');
+    assert.equal(res.status, 400);
+  });
 });
 
 describe('/sponsor/* rate limiting', () => {
