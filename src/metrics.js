@@ -206,6 +206,14 @@ export const buildInfo = new client.Gauge({
   registers: [registry],
 });
 
+// --- Auto-withdraw sweep index (autoWithdraw.js) ---------------------------
+
+export const autoWithdrawIndexSize = new client.Gauge({
+  name: 'arbiter_auto_withdraw_index_size',
+  help: 'Number of workers currently tracked in the auto-withdraw sweep index.',
+  registers: [registry],
+});
+
 // Label values a recovery sweep can emit — initialised to 0 up front so an
 // alert on "> 0" has a series to evaluate from the first scrape instead of
 // relying on absent() gymnastics.

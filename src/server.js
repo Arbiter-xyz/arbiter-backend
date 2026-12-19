@@ -291,8 +291,9 @@ function refuseWhileDraining(req, res, next) {
 async function storeReachable() {
   const client = store.getClient();
   if (!client) return true; // in-memory store: nothing to reach
+  const timeoutMs = config.health?.storePingTimeoutMs ?? 1_000;
   try {
-    return (await Promise.race([client.ping(), new Promise((resolve) => setTimeout(() => resolve(null), 1_000))])) === 'PONG';
+    return (await Promise.race([client.ping(), new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs))])) === 'PONG';
   } catch {
     return false;
   }
@@ -304,21 +305,14 @@ app.get('/health', async (req, res) => {
   // deploymentFingerprint() (#465/#163) was written for exactly this route
   // but never actually called from it, so canary.js's comparePreflight()
   // cross-instance check had no real data to compare. storeReachable is a
-  // best-effort ping: a RedisStore failing it just means the fingerprint
-  // reports it honestly, never that /health itself fails.
-  let storeReachable = true;
-  if (store instanceof RedisStore) {
-    try {
-      await store.client.ping();
-    } catch {
-      storeReachable = false;
-    }
-  }
+  // best-effort, time-bounded ping: a RedisStore failing it just means the
+  // fingerprint reports it honestly, never that /health itself fails.
+  const reachable = await storeReachable();
   const fingerprint = deploymentFingerprint({
     config,
     instanceId: INSTANCE_ID,
     storeKind: store instanceof RedisStore ? 'redis' : 'memory',
-    storeReachable,
+    storeReachable: reachable,
   });
   res.json({ ok: true, onlineWorkers: await onlineWorkerCount(), contractId: config.contractId, ...fingerprint });
 });
@@ -1191,7 +1185,12 @@ app.get('/workers/:address/auto-withdraw', requireWorkerSession, async (req, res
   }
 });
 
-app.put('/workers/:address/auto-withdraw', rateLimited('workerSettings', byIp), requireWorkerSession, async (req, res) => {
+// PUT has merge semantics: any field omitted from the body (undefined) keeps
+// its stored value. Clearing the beneficiary requires an explicit
+// `beneficiaryAddress: null`; `enabled` defaults to the stored value (or true
+// only when no settings exist yet). Omitted fields are forwarded as
+// `undefined` so setAutoWithdrawSettings can apply that merge.
+app.put('/workers/:address/auto-withdraw', rateLimited('push', byIp), requireWorkerSession, async (req, res) => {
   const { enabled, thresholdStroops, beneficiaryAddress } = req.body || {};
   try {
     const settings = await setAutoWithdrawSettings(req.params.address, { enabled, thresholdStroops, beneficiaryAddress });

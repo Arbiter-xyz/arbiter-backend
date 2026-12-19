@@ -2,7 +2,7 @@ import { StrKey } from '@stellar/stellar-sdk';
 import { store } from './store.js';
 import { config } from './config.js';
 import { stroopsToUsdc } from './pricing.js';
-import { getWorkerCredits, getWorkerWithdrawals, getEarnersForYear, getWorkerEarningYears } from './earnings.js';
+import { getWorkerCredits, getWorkerWithdrawals, getEarnersForYear, getWorkerEarningYears, monthOf } from './earnings.js';
 
 /**
  * Annual earnings summary for US-based workers, shaped like a 1099-NEC
@@ -165,12 +165,14 @@ export async function buildTaxSummary(workerAddress, year, { includeLines = fals
     getTaxProfile(workerAddress),
   ]);
 
+  const taxTimezone = config.tax.timezone || 'UTC';
+  const periodBasis = `calendar year, ${taxTimezone}`;
   const monthlyStroops = Array.from({ length: 12 }, () => 0n);
   let grossStroops = 0n;
   for (const c of credits) {
     const amount = BigInt(c.amountStroops);
     grossStroops += amount;
-    monthlyStroops[new Date(c.creditedAt).getUTCMonth()] += amount;
+    monthlyStroops[monthOf(c.creditedAt, taxTimezone)] += amount;
   }
   const withdrawnStroops = withdrawals.reduce((sum, w) => sum + BigInt(w.amountStroops), 0n);
 
@@ -182,8 +184,9 @@ export async function buildTaxSummary(workerAddress, year, { includeLines = fals
   const summary = {
     form: '1099-NEC-style summary (informational, not a filed IRS form)',
     taxYear: year,
+    periodBasis,
     currency: 'USD',
-    valuation: 'USDC credited on-chain, valued at 1 USDC = 1 USD at time of credit',
+    valuation: `USDC credited on-chain, valued at 1 USDC = 1 USD at time of credit; tax year and monthly buckets follow ${periodBasis}`,
     payer: {
       name: config.tax.payerName || null,
       tin: config.tax.payerTin || null,
@@ -283,6 +286,7 @@ export function taxSummaryToCsv(summary) {
   const r = summary.recipient;
   const rows = [
     ['Tax year', summary.taxYear],
+    ['Period basis', summary.periodBasis],
     ['Form', summary.form],
     ['Payer name', summary.payer.name],
     ['Payer TIN', summary.payer.tin],
@@ -297,7 +301,7 @@ export function taxSummaryToCsv(summary) {
     ['Meets reporting threshold', summary.meetsReportingThreshold ? 'yes' : 'no'],
     ['Valuation', summary.valuation],
     [],
-    ['Month', 'Amount (USD)'],
+    [`Month (${summary.periodBasis})`, 'Amount (USD)'],
     ...summary.monthly.map((m) => [m.month, m.amount]),
     [],
     ['Date (UTC)', 'Question ID', 'Amount (USD)', 'Payout transaction'],
@@ -311,6 +315,7 @@ export function taxSummaryToCsv(summary) {
 export function taxSummariesToCsv(summaries) {
   const header = [
     'tax_year',
+    'period_basis',
     'stellar_address',
     'us_person',
     'legal_name',
@@ -335,6 +340,7 @@ export function taxSummariesToCsv(summaries) {
     const a = r.mailingAddress || {};
     return [
       s.taxYear,
+      s.periodBasis,
       r.stellarAddress,
       r.usPerson === null ? '' : r.usPerson ? 'yes' : 'no',
       r.legalName,

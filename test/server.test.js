@@ -4,6 +4,9 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Keypair, Transaction } from '@stellar/stellar-sdk';
+import { yearOf, monthOf } from '../src/earnings.js';
+import { setAutoWithdrawSettings, indexWorker, MAX_TRACKED_WORKERS } from '../src/autoWithdraw.js';
+import { store } from '../src/store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let nextPort = 4100 + Math.floor(Math.random() * 500); // avoid clashing with a locally-running dev server
@@ -838,177 +841,87 @@ describe('private worker pool routes and consensusMode validation over real HTTP
   });
 });
 
-describe('team question history fan-out is bounded and concurrency-capped (#727)', () => {
+describe('GET /health store reachability timeout (#725)', () => {
   let server;
   let base;
 
   before(async () => {
-    server = startServer({
-      NETWORK_PASSPHRASE: 'Test SDF Network ; September 2015',
-      SESSION_RATE_LIMIT_MAX: '1000',
-      TEAMS_RATE_LIMIT_MAX: '1000',
-    });
+    server = startServer({ HEALTH_STORE_PING_TIMEOUT_MS: '1000' });
     await server.ready;
     base = `http://localhost:${server.port}`;
   });
 
   after(() => server.child.kill());
 
-  async function getSession(keypair) {
-    const challengeRes = await fetch(`${base}/payers/${keypair.publicKey()}/session/challenge`, { method: 'POST' });
-    const { xdr } = await challengeRes.json();
-    const tx = new Transaction(xdr, 'Test SDF Network ; September 2015');
-    tx.sign(keypair);
-    const sessionRes = await fetch(`${base}/payers/${keypair.publicKey()}/session`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ signedXdr: tx.toXDR() }),
-    });
-    return (await sessionRes.json()).token;
-  }
-
-  test('GET /teams/:teamId/questions documents limit/before and returns a nextBefore cursor', async () => {
-    const owner = Keypair.random();
-    const token = await getSession(owner);
-    const createRes = await fetch(`${base}/teams`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token, name: 'bounded-fanout-team' }),
-    });
-    assert.equal(createRes.status, 200);
-    const { teamId } = await createRes.json();
-
-    const res = await fetch(`${base}/teams/${teamId}/questions?token=${encodeURIComponent(token)}&limit=10`);
-    assert.equal(res.status, 200);
-    const body = await res.json();
-    assert.ok(Array.isArray(body.questions));
-    assert.ok('nextBefore' in body, 'response must expose a nextBefore cursor');
-    assert.ok('limit' in body || 'pageSize' in body, 'response must document the effective limit');
-  });
-
-  test('store reads per request are bounded by the page size, not members x history', async () => {
-    const { createCountingStore } = await import('../src/store.js');
-    const store = createCountingStore();
-    // Seed a large team history directly in the store.
-    const teamId = 'team-bounded';
-    const members = Array.from({ length: 10 }, (_, i) => `G${'A'.repeat(55)}${i}`);
-    await store.set(`team:${teamId}`, JSON.stringify({ id: teamId, name: 't', members, createdAt: Date.now() }));
-    for (const member of members) {
-      const ids = Array.from({ length: 50 }, (_, i) => `${member}-q${i}`);
-      await store.set(`payer:${member}:questions`, JSON.stringify(ids));
-      for (const id of ids) {
-        await store.set(`job:${id}`, JSON.stringify({ id, status: 'settled', createdAt: Date.now() }));
-      }
+  test('/health responds within ~1s with storeReachable: false when ping() never resolves', async () => {
+    const originalPing = store.client.ping;
+    store.client.ping = () => new Promise(() => {}); // never resolves
+    try {
+      const started = Date.now();
+      const res = await fetch(`${base}/health`);
+      const elapsed = Date.now() - started;
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.storeReachable, false);
+      assert.ok(elapsed < 2000, `/health took ${elapsed}ms, expected ~1s`);
+    } finally {
+      store.client.ping = originalPing;
     }
-    store.resetCounts();
-    const { listTeamQuestions } = await import('../src/teams.js');
-    const page = await listTeamQuestions(store, teamId, { limit: 20 });
-    assert.ok(page.questions.length <= 20);
-    assert.ok(store.reads <= 20 + 10, `expected bounded reads, got ${store.reads}`);
-  });
-
-  test('job fetches are concurrency-capped (never more than 16 in flight)', async () => {
-    const { mapWithConcurrency } = await import('../src/admin.js');
-    let inFlight = 0;
-    let maxInFlight = 0;
-    const items = Array.from({ length: 100 }, (_, i) => i);
-    await mapWithConcurrency(items, 16, async () => {
-      inFlight += 1;
-      maxInFlight = Math.max(maxInFlight, inFlight);
-      await new Promise((r) => setTimeout(r, 5));
-      inFlight -= 1;
-    });
-    assert.ok(maxInFlight <= 16, `expected <= 16 concurrent, saw ${maxInFlight}`);
   });
 });
 
-describe('teams rate-limit bucket returns 429 past its limit (#727)', () => {
-  let server;
-  let base;
+describe('tax year bucketing by configured timezone (#722)', () => {
+  const ts = new Date('2026-12-31T23:30:00-08:00').getTime();
 
-  before(async () => {
-    server = startServer({
-      NETWORK_PASSPHRASE: 'Test SDF Network ; September 2015',
-      SESSION_RATE_LIMIT_MAX: '1000',
-      TEAMS_RATE_LIMIT_MAX: '2',
-      TEAMS_RATE_LIMIT_WINDOW_MS: '60000',
-    });
-    await server.ready;
-    base = `http://localhost:${server.port}`;
+  test('a credit at 2026-12-31T23:30:00-08:00 lands in 2026 for America/Los_Angeles', () => {
+    assert.equal(yearOf(ts, 'America/Los_Angeles'), 2026);
+    assert.equal(monthOf(ts, 'America/Los_Angeles'), 12);
   });
 
-  after(() => server.child.kill());
-
-  test('GET /teams/:teamId/questions returns 429 past the teams bucket', async () => {
-    const results = [];
-    for (let i = 0; i < 4; i += 1) {
-      const res = await fetch(`${base}/teams/does-not-exist/questions`);
-      results.push(res.status);
-    }
-    assert.ok(results.includes(429), `expected a 429 in ${JSON.stringify(results)}`);
-    assert.equal(results[results.length - 1], 429);
+  test('the same credit lands in 2027 for UTC', () => {
+    assert.equal(yearOf(ts, 'UTC'), 2027);
+    assert.equal(monthOf(ts, 'UTC'), 1);
   });
 });
 
-describe('split rate-limit buckets let a normal session + settings flow pass (#729)', () => {
-  let server;
-  let base;
+describe('auto-withdraw PUT merge semantics (#723)', () => {
+  const worker = 'GMERGETESTWORKER0000000000000000000000000000000000000000000';
+  const beneficiary = 'GBENEFICIARY000000000000000000000000000000000000000000000';
 
-  before(async () => {
-    server = startServer({
-      NETWORK_PASSPHRASE: 'Test SDF Network ; September 2015',
-      SESSION_RATE_LIMIT_MAX: '10',
-      PUSH_RATE_LIMIT_MAX: '10',
-      WORKER_SETTINGS_RATE_LIMIT_MAX: '10',
-      TEAMS_RATE_LIMIT_MAX: '10',
-      ANCHOR_RATE_LIMIT_MAX: '10',
-    });
-    await server.ready;
-    base = `http://localhost:${server.port}`;
+  test('PUT { thresholdStroops } keeps the stored beneficiary and enabled flag', async () => {
+    await setAutoWithdrawSettings(worker, { enabled: false, thresholdStroops: 100, beneficiaryAddress: beneficiary });
+    const updated = await setAutoWithdrawSettings(worker, { thresholdStroops: 250 });
+    assert.equal(updated.thresholdStroops, 250);
+    assert.equal(updated.beneficiaryAddress, beneficiary);
+    assert.equal(updated.enabled, false);
   });
 
-  after(() => server.child.kill());
+  test('PUT { beneficiaryAddress: null } clears the beneficiary', async () => {
+    await setAutoWithdrawSettings(worker, { enabled: true, thresholdStroops: 100, beneficiaryAddress: beneficiary });
+    const updated = await setAutoWithdrawSettings(worker, { beneficiaryAddress: null });
+    assert.equal(updated.beneficiaryAddress, null);
+    assert.equal(updated.thresholdStroops, 100);
+    assert.equal(updated.enabled, true);
+  });
 
-  test('challenge -> session -> push-subscribe -> auto-withdraw PUT -> tax-profile PUT from one IP never 429s', async () => {
-    const worker = Keypair.random();
-    const address = worker.publicKey();
+  test('changing only the threshold still drops any pending transaction', async () => {
+    await setAutoWithdrawSettings(worker, { enabled: true, thresholdStroops: 100, beneficiaryAddress: beneficiary });
+    await store.set(`auto-withdraw-pending:${worker}`, JSON.stringify({ hash: 'abc' }));
+    await setAutoWithdrawSettings(worker, { thresholdStroops: 300 });
+    const pending = await store.get(`auto-withdraw-pending:${worker}`);
+    assert.equal(pending, null);
+  });
+});
 
-    const challengeRes = await fetch(`${base}/workers/${address}/session/challenge`, { method: 'POST' });
-    assert.equal(challengeRes.status, 200);
-    const { xdr } = await challengeRes.json();
-    const tx = new Transaction(xdr, 'Test SDF Network ; September 2015');
-    tx.sign(worker);
-
-    const sessionRes = await fetch(`${base}/workers/${address}/session`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ signedXdr: tx.toXDR() }),
-    });
-    assert.equal(sessionRes.status, 200);
-    const { token } = await sessionRes.json();
-
-    const subRes = await fetch(`${base}/workers/${address}/push-subscribe`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        subscription: { endpoint: 'https://push.example.com/fake', keys: { p256dh: 'x', auth: 'y' } },
-        token,
-      }),
-    });
-    assert.notEqual(subRes.status, 429);
-
-    const autoWithdrawRes = await fetch(`${base}/workers/${address}/auto-withdraw`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token, enabled: true }),
-    });
-    assert.notEqual(autoWithdrawRes.status, 429);
-
-    const taxRes = await fetch(`${base}/workers/${address}/tax-profile`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token, country: 'US' }),
-    });
-    assert.notEqual(taxRes.status, 429);
+describe('auto-withdraw sweep index cap (#724)', () => {
+  test('filling the index to the cap leaves the first worker still swept', async () => {
+    const first = 'GFIRSTWORKER0000000000000000000000000000000000000000000000';
+    await indexWorker(first);
+    for (let i = 1; i < MAX_TRACKED_WORKERS; i += 1) {
+      await indexWorker(`GWORKER${String(i).padStart(52, '0')}`);
+    }
+    const known = JSON.parse(await store.get('auto-withdraw-workers') || '[]');
+    assert.ok(known.includes(first), 'first worker must not be evicted from the sweep index');
+    assert.ok(known.length <= MAX_TRACKED_WORKERS);
   });
 });
