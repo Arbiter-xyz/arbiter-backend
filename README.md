@@ -458,7 +458,21 @@ undo-window hold. Questions that were already dispatched finish normally.
 Sandbox requests are unaffected. Windows that overlap or touch are merged
 into a single pause.
 
+## Tax reporting
+
+Worker earnings are bucketed into tax years by **calendar year in
+`TAX_TIMEZONE`** (an IANA timezone name, default `UTC`). The year is part
+of the storage key (`earnings-credits:<worker>:<year>`), so it is fixed at
+write time; changing `TAX_TIMEZONE` later does not re-bucket existing
+credits and requires migrating the existing bucketed keys. Monthly buckets
+in the tax report use the same timezone.
+
+The tax summary JSON and the CSV header block both report the basis
+explicitly as `periodBasis` (for example `"calendar year, UTC"`), so a
+worker or accountant can see which timezone the years follow.
+
 ## Dependency updates
+=======
 
 `.github/dependabot.yml` runs a weekly npm update job. Minor and patch bumps
 are grouped into one PR, and each major bump gets its own. It's scoped to

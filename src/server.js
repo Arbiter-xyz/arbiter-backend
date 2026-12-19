@@ -47,7 +47,11 @@ import {
   listAnchorKyc,
   listReferralEarnings,
   getReadReplicaStatus,
+  getWorkerRisk,
+  parseTransactionFilters,
+  AdminQueryError,
 } from './admin.js';
+import { mountWorkerRiskRoutes } from './workerRisk.js';
 import { listPaymentReversals } from './paymentReversals.js';
 import { getAnchorConfig, isAnchorConfigured } from './anchorClient.js';
 import { recordAnchorTransaction, recordAnchorKyc } from './anchorRecords.js';
@@ -220,14 +224,60 @@ app.use(express.json());
 function rateLimited(bucket, keyFn) {
   return async (req, res, next) => {
     const { max, windowMs } = config.rateLimits[bucket];
-    const allowed = await checkRateLimit(`${bucket}:${keyFn(req)}`, max, windowMs);
+    const result = await checkRateLimit(`${bucket}:${keyFn(req)}`, max, windowMs);
+    const allowed = typeof result === 'object' && result !== null ? result.allowed : Boolean(result);
     if (!allowed) {
+      const retryAfterMs = typeof result === 'object' && result !== null ? result.retryAfterMs : undefined;
+      const windowSeconds = Math.max(1, Math.ceil(windowMs / 1000));
+      const retryAfterSeconds = Math.min(
+        windowSeconds,
+        Math.max(1, Math.ceil((Number(retryAfterMs) || windowMs) / 1000)),
+      );
+      res.set('Retry-After', String(retryAfterSeconds));
+      res.set('RateLimit-Limit', String(max));
+      res.set('RateLimit-Remaining', '0');
       return res.status(429).json({ error: `rate limit exceeded for ${bucket}, try again shortly` });
     }
     next();
   };
 }
 const byIp = (req) => req.ip;
+
+/** Bounded-concurrency map: runs at most `limit` tasks at once, preserving
+ * input order in the result. Used for fan-outs that would otherwise issue
+ * one store read per item in parallel (see GET /teams/:teamId/questions). */
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+/** Parses ?limit (default 50, max 200) and ?before (createdAt cursor) for
+ * the paginated question-history routes. */
+function parseHistoryPage(query) {
+  const rawLimit = Number(query.limit);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 200) : 50;
+  const rawBefore = Number(query.before);
+  const before = Number.isFinite(rawBefore) && rawBefore > 0 ? rawBefore : null;
+  return { limit, before };
+}
+
+/** Sorts merged questions newest-first, applies the `before` cursor and
+ * `limit`, and returns the page plus the cursor for the next page. */
+function paginateQuestions(questions, { limit, before }) {
+  const sorted = [...questions].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  const filtered = before === null ? sorted : sorted.filter((q) => (q.createdAt || 0) < before);
+  const page = filtered.slice(0, limit);
+  const nextBefore = filtered.length > limit ? (page[page.length - 1]?.createdAt ?? null) : null;
+  return { page, nextBefore };
+}
 
 /** Once SIGTERM starts a drain, new questions go elsewhere (the client
  * retries against whichever instance is live) while this one finishes the
@@ -241,8 +291,9 @@ function refuseWhileDraining(req, res, next) {
 async function storeReachable() {
   const client = store.getClient();
   if (!client) return true; // in-memory store: nothing to reach
+  const timeoutMs = config.health?.storePingTimeoutMs ?? 1_000;
   try {
-    return (await Promise.race([client.ping(), new Promise((resolve) => setTimeout(() => resolve(null), 1_000))])) === 'PONG';
+    return (await Promise.race([client.ping(), new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs))])) === 'PONG';
   } catch {
     return false;
   }
@@ -254,21 +305,14 @@ app.get('/health', async (req, res) => {
   // deploymentFingerprint() (#465/#163) was written for exactly this route
   // but never actually called from it, so canary.js's comparePreflight()
   // cross-instance check had no real data to compare. storeReachable is a
-  // best-effort ping: a RedisStore failing it just means the fingerprint
-  // reports it honestly, never that /health itself fails.
-  let storeReachable = true;
-  if (store instanceof RedisStore) {
-    try {
-      await store.client.ping();
-    } catch {
-      storeReachable = false;
-    }
-  }
+  // best-effort, time-bounded ping: a RedisStore failing it just means the
+  // fingerprint reports it honestly, never that /health itself fails.
+  const reachable = await storeReachable();
   const fingerprint = deploymentFingerprint({
     config,
     instanceId: INSTANCE_ID,
     storeKind: store instanceof RedisStore ? 'redis' : 'memory',
-    storeReachable,
+    storeReachable: reachable,
   });
   res.json({ ok: true, onlineWorkers: await onlineWorkerCount(), contractId: config.contractId, ...fingerprint });
 });
@@ -530,7 +574,7 @@ app.post('/oracle', refuseWhileDraining, rateLimited('oracle', byIp), async (req
 // does.
 // ---------------------------------------------------------------------
 
-mountSessionRoutes(app, '/payers', rateLimited('push', byIp));
+mountSessionRoutes(app, '/payers', rateLimited('session', byIp));
 
 app.get('/payers/:address/balance', async (req, res) => {
   if (requiresAuth(req.params.address) && (await verifySession(req.query.token)) !== req.params.address) {
@@ -603,7 +647,16 @@ app.get('/oracle/:jobId/provenance/verify', async (req, res) => {
         payout = { txHash, ok: false, checks: [{ name: 'on-chain transaction retrievable', ok: false, detail: 'RPC endpoint no longer has this transaction' }] };
       }
     } catch (err) {
-      payout = { txHash, ok: false, checks: [{ name: 'on-chain transaction decodes', ok: false, detail: String(err.message || err) }] };
+      // Never surface the thrown error publicly: Soroban RPC / XDR decoder
+      // errors can carry internal RPC URLs (including key-bearing provider
+      // URLs) or upstream response bodies. Log the real error, return a
+      // fixed public detail.
+      const jobId = req.params.jobId;
+      req.log.warn({ err, jobId }, 'provenance verify: failed to fetch/decode settlement transaction');
+      const detail = /decode|xdr|envelope/i.test(String(err?.message || ''))
+        ? 'transaction could not be decoded'
+        : 'transaction could not be fetched';
+      payout = { txHash, ok: false, checks: [{ name: 'on-chain transaction decodes', ok: false, detail }] };
     }
   }
 
@@ -622,17 +675,22 @@ app.get('/oracle/:jobId/provenance/verify', async (req, res) => {
 // after JOB_RESULT_TTL_MS same as everything else in jobs.js, so very old
 // entries in the index may resolve to nothing — filtered out below rather
 // than surfaced as broken rows.
-app.get('/payers/:address/questions', async (req, res) => {
+app.get('/payers/:address/questions', rateLimited('teams', byIp), async (req, res) => {
   if (requiresAuth(req.params.address) && (await verifySession(req.query.token)) !== req.params.address) {
     return res.status(401).json({ error: 'a valid session token for this address is required — see POST /payers/:address/session' });
   }
+  const { limit, before } = parseHistoryPage(req.query);
   const ids = await getPayerQuestionIds(req.params.address);
-  const jobs = await Promise.all(ids.map((id) => getJobStatus(id)));
+  const jobs = await mapWithConcurrency(ids, 16, (id) => getJobStatus(id));
   const summary = summarizePayerQuestions(ids, jobs);
-  const { spendByCategory, spendByDay } = bucketPayerSpend(summary.questions);
+  const { page, nextBefore } = paginateQuestions(summary.questions, { limit, before });
+  const { spendByCategory, spendByDay } = bucketPayerSpend(page);
 
   res.json({
-    questions: summary.questions,
+    questions: page,
+    limit,
+    before,
+    nextBefore,
     totalTracked: summary.totalTracked,
     totalSpendStroops: summary.totalSpendStroops.toString(),
     totalSpend: stroopsToUsdc(summary.totalSpendStroops),
@@ -694,7 +752,7 @@ app.get('/payers/:address/pool', async (req, res) => {
 });
 
 // body: { token, workers: [address, ...] }
-app.post('/payers/:address/pool', rateLimited('push', byIp), async (req, res) => {
+app.post('/payers/:address/pool', rateLimited('teams', byIp), async (req, res) => {
   const { token, workers } = req.body || {};
   if (!(await requirePoolOwner(req, res, token))) return;
   await handlePoolWrite(req, res, () => addPoolWorkers(req.params.address, workers));
@@ -702,7 +760,7 @@ app.post('/payers/:address/pool', rateLimited('push', byIp), async (req, res) =>
 
 // Removes one worker. Token goes in the query string, same as the GET,
 // since DELETE bodies aren't reliably passed through by proxies.
-app.delete('/payers/:address/pool/:worker', rateLimited('push', byIp), async (req, res) => {
+app.delete('/payers/:address/pool/:worker', rateLimited('teams', byIp), async (req, res) => {
   if (!(await requirePoolOwner(req, res, req.query.token))) return;
   await handlePoolWrite(req, res, () => removePoolWorkers(req.params.address, [req.params.worker]));
 });
@@ -739,7 +797,7 @@ function teamRoute(handler) {
 }
 
 // body: { address, token, name }
-app.post('/teams', rateLimited('push', byIp), teamRoute(async (req, res, actor) => {
+app.post('/teams', rateLimited('teams', byIp), teamRoute(async (req, res, actor) => {
   res.status(201).json({ team: await createTeam(actor, req.body?.name) });
 }));
 
@@ -752,29 +810,29 @@ app.get('/teams/:teamId', teamRoute(async (req, res, actor) => {
 }));
 
 // body: { address, token, name }
-app.patch('/teams/:teamId', rateLimited('push', byIp), teamRoute(async (req, res, actor) => {
+app.patch('/teams/:teamId', rateLimited('teams', byIp), teamRoute(async (req, res, actor) => {
   res.json({ team: await renameTeam(req.params.teamId, actor, req.body?.name) });
 }));
 
-app.delete('/teams/:teamId', rateLimited('push', byIp), teamRoute(async (req, res, actor) => {
+app.delete('/teams/:teamId', rateLimited('teams', byIp), teamRoute(async (req, res, actor) => {
   await deleteTeam(req.params.teamId, actor);
   res.json({ ok: true, id: req.params.teamId });
 }));
 
 // body: { address, token, members: [address, ...], role?: 'member' | 'admin' }
-app.post('/teams/:teamId/members', rateLimited('push', byIp), teamRoute(async (req, res, actor) => {
+app.post('/teams/:teamId/members', rateLimited('teams', byIp), teamRoute(async (req, res, actor) => {
   const { members, role } = req.body || {};
   res.json({ team: await addMembers(req.params.teamId, actor, members, role ?? 'member') });
 }));
 
 // body: { address, token, role: 'member' | 'admin' | 'owner' } — 'owner' transfers ownership.
-app.patch('/teams/:teamId/members/:member', rateLimited('push', byIp), teamRoute(async (req, res, actor) => {
+app.patch('/teams/:teamId/members/:member', rateLimited('teams', byIp), teamRoute(async (req, res, actor) => {
   res.json({ team: await setMemberRole(req.params.teamId, actor, req.params.member, req.body?.role) });
 }));
 
 // Remove a member, or leave (member === address). Credentials go in the
 // query string, same as DELETE /payers/:address/pool/:worker.
-app.delete('/teams/:teamId/members/:member', rateLimited('push', byIp), teamRoute(async (req, res, actor) => {
+app.delete('/teams/:teamId/members/:member', rateLimited('teams', byIp), teamRoute(async (req, res, actor) => {
   res.json({ team: await removeMember(req.params.teamId, actor, req.params.member) });
 }));
 
@@ -782,27 +840,33 @@ app.delete('/teams/:teamId/members/:member', rateLimited('push', byIp), teamRout
 // (GET /payers/:address/questions), merged, with the same spend buckets
 // plus a per-member breakdown. Any member may read it — sharing that
 // visibility is what a team is for.
-app.get('/teams/:teamId/questions', teamRoute(async (req, res, actor) => {
+app.get('/teams/:teamId/questions', rateLimited('teams', byIp), teamRoute(async (req, res, actor) => {
   const team = await requireTeamRole(req.params.teamId, actor, 'member');
-  const perMember = await Promise.all(
-    team.members.map(async ({ address }) => {
-      const ids = await getPayerQuestionIds(address);
-      const jobs = await Promise.all(ids.map((id) => getJobStatus(id)));
-      return { address, summary: summarizePayerQuestions(ids, jobs) };
-    }),
-  );
+  const { limit, before } = parseHistoryPage(req.query);
 
-  const questions = perMember
-    .flatMap(({ address, summary }) => summary.questions.map((q) => ({ ...q, askedBy: address })))
-    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  // Bounded fan-out: at most 16 concurrent store reads at a time, instead of
+  // members × history unbounded Promise.all (up to ~20,000 concurrent GETs).
+  const perMember = await mapWithConcurrency(team.members, 16, async ({ address }) => {
+    const ids = await getPayerQuestionIds(address);
+    const jobs = await mapWithConcurrency(ids, 16, (id) => getJobStatus(id));
+    return { address, summary: summarizePayerQuestions(ids, jobs) };
+  });
+
+  const allQuestions = perMember.flatMap(({ address, summary }) =>
+    summary.questions.map((q) => ({ ...q, askedBy: address })),
+  );
+  const { page, nextBefore } = paginateQuestions(allQuestions, { limit, before });
   const totalSpendStroops = perMember.reduce((sum, m) => sum + m.summary.totalSpendStroops, 0n);
   const resolved = perMember.reduce((n, m) => n + m.summary.resolved, 0);
   const settled = perMember.reduce((n, m) => n + m.summary.settled, 0);
-  const { spendByCategory, spendByDay } = bucketPayerSpend(questions);
+  const { spendByCategory, spendByDay } = bucketPayerSpend(page);
 
   res.json({
     teamId: team.id,
-    questions,
+    questions: page,
+    limit,
+    before,
+    nextBefore,
     totalTracked: perMember.reduce((n, m) => n + m.summary.totalTracked, 0),
     totalSpendStroops: totalSpendStroops.toString(),
     totalSpend: stroopsToUsdc(totalSpendStroops),
@@ -1121,6 +1185,11 @@ app.get('/workers/:address/auto-withdraw', requireWorkerSession, async (req, res
   }
 });
 
+// PUT has merge semantics: any field omitted from the body (undefined) keeps
+// its stored value. Clearing the beneficiary requires an explicit
+// `beneficiaryAddress: null`; `enabled` defaults to the stored value (or true
+// only when no settings exist yet). Omitted fields are forwarded as
+// `undefined` so setAutoWithdrawSettings can apply that merge.
 app.put('/workers/:address/auto-withdraw', rateLimited('push', byIp), requireWorkerSession, async (req, res) => {
   const { enabled, thresholdStroops, beneficiaryAddress } = req.body || {};
   try {
@@ -1139,7 +1208,7 @@ app.put('/workers/:address/auto-withdraw', rateLimited('push', byIp), requireWor
   }
 });
 
-app.delete('/workers/:address/auto-withdraw', rateLimited('push', byIp), requireWorkerSession, async (req, res) => {
+app.delete('/workers/:address/auto-withdraw', rateLimited('workerSettings', byIp), requireWorkerSession, async (req, res) => {
   try {
     await deleteAutoWithdrawSettings(req.params.address);
     res.json({ ok: true });
@@ -1176,7 +1245,7 @@ app.get('/workers/:address/tax-profile', requireWorkerSession, async (req, res) 
   res.json(profile);
 });
 
-app.put('/workers/:address/tax-profile', rateLimited('push', byIp), requireWorkerSession, async (req, res) => {
+app.put('/workers/:address/tax-profile', rateLimited('workerSettings', byIp), requireWorkerSession, async (req, res) => {
   try {
     res.json(await saveTaxProfile(req.params.address, req.body || {}));
   } catch (err) {
@@ -1244,7 +1313,7 @@ app.post('/workers/:address/push-unsubscribe', rateLimited('push', byIp), async 
 // workerId convenience remains open (see workerAuth.js for why that's safe).
 // ---------------------------------------------------------------------
 
-mountSessionRoutes(app, '/workers', rateLimited('push', byIp));
+mountSessionRoutes(app, '/workers', rateLimited('session', byIp));
 
 // ---------------------------------------------------------------------
 // Referrals and automated onboarding — see referrals.js. Minting and
@@ -1355,8 +1424,17 @@ app.get('/app/events', async (req, res) => {
     return res.status(401).json({ error: 'a valid session token for this address is required — see POST /workers/:address/session' });
   }
 
-  const allowed = await checkConnectionRateLimit(req.ip);
+  const connLimit = await checkConnectionRateLimit(req.ip);
+  const allowed = typeof connLimit === 'object' && connLimit !== null ? connLimit.allowed : Boolean(connLimit);
   if (!allowed) {
+    const retryAfterMs = typeof connLimit === 'object' && connLimit !== null ? connLimit.retryAfterMs : undefined;
+    const windowMs = config.rateLimits?.sse?.windowMs ?? 60_000;
+    const windowSeconds = Math.max(1, Math.ceil(windowMs / 1000));
+    const retryAfterSeconds = Math.min(
+      windowSeconds,
+      Math.max(1, Math.ceil((Number(retryAfterMs) || windowMs) / 1000)),
+    );
+    res.set('Retry-After', String(retryAfterSeconds));
     return res.status(429).json({ error: 'too many worker connections from this address, try again shortly' });
   }
 
@@ -1416,10 +1494,19 @@ app.post('/app/answer', rateLimited('answer', byIp), async (req, res) => {
 // access control.
 // ---------------------------------------------------------------------
 
+// Optional filters (#91): ?payer=&status=&outcome=&from=&to= (from
+// inclusive, to exclusive; epoch ms or ISO-8601). See listTransactions().
 app.get('/admin/transactions', requireAdmin, async (req, res) => {
   const limit = Math.min(Number(req.query.limit) || 50, 200);
   const offset = Number(req.query.offset) || 0;
-  res.json(await listTransactions({ limit, offset }));
+  let filters;
+  try {
+    filters = parseTransactionFilters(req.query);
+  } catch (err) {
+    if (err instanceof AdminQueryError) return res.status(400).json({ error: err.message });
+    throw err;
+  }
+  res.json(await listTransactions({ limit, offset, ...filters }));
 });
 
 function adminPage(query) {
@@ -1429,6 +1516,10 @@ function adminPage(query) {
 app.get('/admin/workers', requireAdmin, async (req, res) => {
   res.json({ workers: await listWorkers(adminPage(req.query)) });
 });
+
+// Informational per-worker risk score for the manual review queue (#122).
+// Never feeds dispatch eligibility — see workerRisk.js.
+mountWorkerRiskRoutes(app, requireAdmin, { getWorkerRisk });
 
 app.get('/admin/payers', requireAdmin, async (req, res) => {
   res.json({ payers: await listPayers(adminPage(req.query)) });
@@ -1543,7 +1634,7 @@ app.get('/anchor/config', async (req, res) => {
   }
 });
 
-app.post('/anchor/report', rateLimited('push', byIp), async (req, res) => {
+app.post('/anchor/report', rateLimited('anchor', byIp), async (req, res) => {
   const { address, token, kind, status, amount, assetCode, anchorTransactionId, tier } = req.body || {};
   if ((await verifySession(token)) !== address) {
     return res.status(401).json({ error: 'a valid session token for this address is required — see POST /payers/:address/session or /workers/:address/session' });
@@ -1565,10 +1656,59 @@ app.post('/anchor/report', rateLimited('push', byIp), async (req, res) => {
 if (faultInjector) mountFaultRoutes(app, faultInjector, requireAdmin);
 
 // Runs the chain-driven recovery sweep on demand (disasterRecovery.js;
-// docs/runbooks/disaster-recovery.md). `?dryRun=true` classifies every
-// on-chain Pending question without refunding anything.
+// docs/runbooks/disaster-recovery.md). `?dryRun=true` (or 1/yes) classifies
+// every on-chain Pending question without refunding anything. A live sweep
+// additionally requires `confirm=live` so the destructive path is the one
+// that needs exact spelling.
+const RECOVERY_SWEEP_QUERY_KEYS = new Set(['dryRun', 'confirm']);
+const RECOVERY_SWEEP_BODY_KEYS = new Set(['dryRun', 'confirm']);
+
+function parseRecoverySweepFlags(req) {
+  const query = req.query || {};
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+
+  for (const key of Object.keys(query)) {
+    if (!RECOVERY_SWEEP_QUERY_KEYS.has(key)) {
+      return { error: `unknown query parameter: ${key}` };
+    }
+  }
+  for (const key of Object.keys(body)) {
+    if (!RECOVERY_SWEEP_BODY_KEYS.has(key)) {
+      return { error: `unknown body field: ${key}` };
+    }
+  }
+
+  const rawDryRun = query.dryRun !== undefined ? query.dryRun : body.dryRun;
+  const rawConfirm = query.confirm !== undefined ? query.confirm : body.confirm;
+
+  let dryRun = false;
+  if (rawDryRun !== undefined) {
+    if (typeof rawDryRun !== 'string' && typeof rawDryRun !== 'boolean' && typeof rawDryRun !== 'number') {
+      return { error: 'dryRun must be true/1/yes or false/0/no' };
+    }
+    const normalized = String(rawDryRun).trim().toLowerCase();
+    if (normalized === 'true' || normalized === '1' || normalized === 'yes') {
+      dryRun = true;
+    } else if (normalized === 'false' || normalized === '0' || normalized === 'no') {
+      dryRun = false;
+    } else {
+      return { error: 'dryRun must be true/1/yes or false/0/no' };
+    }
+  }
+
+  if (!dryRun) {
+    if (typeof rawConfirm !== 'string' || rawConfirm !== 'live') {
+      return { error: 'a live sweep requires confirm=live' };
+    }
+  }
+
+  return { dryRun };
+}
+
 app.post('/admin/recovery/sweep', requireAdmin, async (req, res) => {
-  const dryRun = req.query.dryRun === 'true';
+  const parsed = parseRecoverySweepFlags(req);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  const { dryRun } = parsed;
   try {
     const report = await runRecoverySweep({
       store,

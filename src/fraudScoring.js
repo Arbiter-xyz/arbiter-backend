@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Fraud-scoring analysis module (issue #96).
  *
@@ -194,7 +192,7 @@ function scoreAsync(histories, overrides) {
     setImmediate(() => {
       try {
         resolve(scoreAll(histories, overrides));
-      } catch (err) {
+      } catch {
         resolve([]);
       }
     });
@@ -210,7 +208,7 @@ function shouldAutoExclude(result, overrides) {
   return Boolean(cfg.autoExclude && result && result.flagged);
 }
 
-module.exports = {
+export {
   DEFAULT_CONFIG,
   resolveConfig,
   scoreWorker,

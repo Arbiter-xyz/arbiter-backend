@@ -20,6 +20,9 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const PROCESS_ENV_RE = /process\.env(?:\.([A-Z][A-Z0-9_]*)|\[\s*['"`]([A-Z][A-Z0-9_]*)['"`]\s*\])/g;
 const ENV_PARAM_RE = /\benv(?:\.([A-Z][A-Z0-9_]*)|\[\s*['"`]([A-Z][A-Z0-9_]*)['"`]\s*\])/g;
+// config.js's typed helpers that take the variable NAME and read
+// process.env[name] themselves, e.g. bigIntEnv('WORKER_MIN_STAKE_STROOPS').
+const ENV_HELPER_RE = /\bbigIntEnv\(\s*['"`]([A-Z][A-Z0-9_]*)['"`]/g;
 const ENTRY_RE = /^(#\s*)?([A-Z][A-Z0-9_]*)=/;
 
 function listJsFiles(dir) {
@@ -66,6 +69,9 @@ export function diffEnv({ referenced, alsoRead, documented, active }) {
 function main() {
   const files = [...listJsFiles(path.join(ROOT, 'src')), path.join(ROOT, 'server.js')].filter((f) => fs.existsSync(f));
   const referenced = collectReferences(files, PROCESS_ENV_RE);
+  for (const [name, where] of collectReferences(files, ENV_HELPER_RE)) {
+    referenced.set(name, new Set([...(referenced.get(name) || []), ...where]));
+  }
   const alsoRead = collectReferences(files, ENV_PARAM_RE);
   const { documented, active } = parseEnvExample(fs.readFileSync(path.join(ROOT, '.env.example'), 'utf8'));
   const { missing, stale } = diffEnv({ referenced, alsoRead, documented, active });
