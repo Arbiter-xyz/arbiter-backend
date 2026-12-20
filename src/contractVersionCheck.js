@@ -42,6 +42,7 @@ export async function checkContractVersion({
   contractId,
   compatibleContractWasmHash,
   fetchHash = fetchDeployedWasmHash,
+  timeoutMs = 10_000,
 }) {
   if (!compatibleContractWasmHash) {
     return { ok: true, skipped: true, reason: 'no compatible contract wasm hash configured' };
@@ -51,7 +52,10 @@ export async function checkContractVersion({
   }
   let deployedHash;
   try {
-    deployedHash = await fetchHash(contractId);
+    deployedHash = await Promise.race([
+      fetchHash(contractId),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timed out')), timeoutMs)),
+    ]);
   } catch (err) {
     return {
       ok: false,
