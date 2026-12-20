@@ -25,6 +25,7 @@ jobs:
         with:
           node-version: 22
       - run: npm run check:env
+      - run: npm run check:docs
       - name: Parse every file under src/
         run: |
           status=0
