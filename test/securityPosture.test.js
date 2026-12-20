@@ -143,6 +143,33 @@ describe('evaluateSecurityPosture', () => {
     const result = evaluateSecurityPosture(SECURE_PROD);
     assert.deepEqual(result.findings, []);
   });
+
+  test('WEBHOOK_ALLOW_INSECURE_TARGETS=true in production is fatal and names the SSRF risk (#636)', () => {
+    const findings = evaluateSecurityPosture({ ...SECURE_PROD, WEBHOOK_ALLOW_INSECURE_TARGETS: 'true' }).findings;
+    assert.equal(findings.length, 1);
+    assert.equal(findings[0].setting, 'WEBHOOK_ALLOW_INSECURE_TARGETS');
+    assert.equal(findings[0].severity, 'fatal');
+    assert.match(findings[0].message, /SSRF/);
+    assert.match(findings[0].message, /local development \/ tests only/);
+  });
+
+  test('WEBHOOK_ALLOW_INSECURE_TARGETS=true is silent in local dev, and false/unset is silent in production (#636)', () => {
+    assert.deepEqual(evaluateSecurityPosture({ WEBHOOK_ALLOW_INSECURE_TARGETS: 'true' }).findings, []);
+    assert.deepEqual(evaluateSecurityPosture({ ...SECURE_PROD, WEBHOOK_ALLOW_INSECURE_TARGETS: 'false' }).findings, []);
+    assert.deepEqual(evaluateSecurityPosture(SECURE_PROD).findings, []);
+  });
+
+  test('a platform marker alone (no NODE_ENV) still makes WEBHOOK_ALLOW_INSECURE_TARGETS=true fatal (#636)', () => {
+    const result = evaluateSecurityPosture({
+      RENDER: 'true',
+      SESSION_SECRET: 'a'.repeat(64),
+      ALLOWED_ORIGINS: 'https://app.example.com',
+      METRICS_TOKEN: 'm'.repeat(32),
+      WEBHOOK_ALLOW_INSECURE_TARGETS: 'true',
+    });
+    assert.deepEqual(settingsOf(result), ['WEBHOOK_ALLOW_INSECURE_TARGETS']);
+    assert.equal(result.findings[0].severity, 'fatal');
+  });
 });
 
 describe('enforceSecurityPosture', () => {
@@ -163,6 +190,13 @@ describe('enforceSecurityPosture', () => {
     assert.equal(lines.length, 1);
     assert.match(lines[0].msg, /INSECURE CONFIG: ALLOWED_ORIGINS/);
     assert.ok(lines[0].obj.productionSignals.includes('NODE_ENV=production'));
+  });
+
+  test('returns false (refuses to start) for WEBHOOK_ALLOW_INSECURE_TARGETS=true in production (#636)', () => {
+    const { lines, log } = captureLog();
+    assert.equal(enforceSecurityPosture({ ...SECURE_PROD, WEBHOOK_ALLOW_INSECURE_TARGETS: 'true' }, log), false);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0].msg, /REFUSING TO START: WEBHOOK_ALLOW_INSECURE_TARGETS/);
   });
 
   test('returns false when any finding is fatal', () => {
