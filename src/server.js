@@ -54,7 +54,7 @@ import {
 import { mountWorkerRiskRoutes } from './workerRisk.js';
 import { listPaymentReversals } from './paymentReversals.js';
 import { getAnchorConfig, isAnchorConfigured } from './anchorClient.js';
-import { recordAnchorTransaction, recordAnchorKyc } from './anchorRecords.js';
+import { createAnchorReportHandler } from './anchorRecords.js';
 import { resolveApiKey, extractApiKey, parseBearer } from './apiKeyAuth.js';
 import { parseConsensusRule } from './consensus.js';
 import { getPrivatePool, addPoolWorkers, removePoolWorkers, PoolValidationError } from './privatePools.js';
@@ -129,6 +129,7 @@ import {
 import { runRecoverySweep, defaultRecoveryDeps, startRecoverySweeper } from './disasterRecovery.js';
 import { startHealthProbes } from './healthProbes.js';
 import { checkContractVersion } from './contractVersionCheck.js';
+import { installCrashHandlers } from './crashHandlers.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1634,24 +1635,9 @@ app.get('/anchor/config', async (req, res) => {
   }
 });
 
-app.post('/anchor/report', rateLimited('anchor', byIp), async (req, res) => {
-  const { address, token, kind, status, amount, assetCode, anchorTransactionId, tier } = req.body || {};
-  if ((await verifySession(token)) !== address) {
-    return res.status(401).json({ error: 'a valid session token for this address is required — see POST /payers/:address/session or /workers/:address/session' });
-  }
-
-  try {
-    if (kind === 'kyc') {
-      await recordAnchorKyc(address, { status, tier });
-    } else {
-      if (!anchorTransactionId) return res.status(400).json({ error: 'anchorTransactionId is required for deposit/withdrawal reports' });
-      await recordAnchorTransaction(address, { kind, status, amount, assetCode, anchorTransactionId });
-    }
-    res.json({ ok: true });
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
-});
+// Session check, then validateAnchorReport() (#716): field-specific 400s,
+// nothing written on bad input, and a generic 500 on store failure.
+app.post('/anchor/report', rateLimited('anchor', byIp), createAnchorReportHandler({ verifySession }));
 
 if (faultInjector) mountFaultRoutes(app, faultInjector, requireAdmin);
 
@@ -1787,21 +1773,48 @@ const server = app.listen(config.port, () => {
 // start fulfillment only once the hold elapses. Anything still running at
 // the deadline falls back to the existing paths: the recovery sweep and
 // the contract's refund_timeout().
-let shuttingDown = false;
+//
+// drainServer() is shared by the signal path below and the crash path
+// (#718); whichever starts first owns the drain and the other awaits it.
+let drainPromise = null;
+function drainServer(reason, { timeoutMs, minWaitMs }) {
+  if (!drainPromise) {
+    drainPromise = (async () => {
+      fulfillmentDrain.beginDrain();
+      logger.info({ reason, inFlight: fulfillmentDrain.inFlightCount() }, 'draining before shutdown');
+      const result = await fulfillmentDrain.waitForIdle({ timeoutMs, minWaitMs });
+      if (result.drained) logger.info('drain complete');
+      else logger.warn({ inFlight: result.inFlight }, 'drain timed out with fulfillments still in flight');
+      server.close();
+    })();
+  }
+  return drainPromise;
+}
+
 async function drainAndExit(signal) {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  fulfillmentDrain.beginDrain();
-  logger.info({ signal, inFlight: fulfillmentDrain.inFlightCount() }, 'draining before shutdown');
-  const result = await fulfillmentDrain.waitForIdle({
+  await drainServer(signal, {
     timeoutMs: config.canary.drainTimeoutMs,
     minWaitMs: isCanary ? 0 : Number(config.undoWindowMs) || 0,
   });
-  if (result.drained) logger.info('drain complete');
-  else logger.warn({ inFlight: result.inFlight }, 'drain timed out with fulfillments still in flight');
-  server.close();
   await new Promise((resolve) => logger.flush(resolve));
   process.exit(0);
 }
 process.once('SIGTERM', () => drainAndExit('SIGTERM'));
 process.once('SIGINT', () => drainAndExit('SIGINT'));
+
+// Safety net for stray rejections/exceptions (#718): log once at fatal,
+// drain with a shorter cap than SIGTERM (no undo-window minimum, since the
+// process state is suspect), flush, exit 1. Installed only when this file is
+// the process entry point. Tests and scripts/boot-smoke-test.js import it as
+// a module, and there it would take over the test runner's own rejection
+// reporting.
+const isEntryPoint = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isEntryPoint) {
+  installCrashHandlers({
+    logger,
+    // The outer cap gets a second over the drain's own timeout so a drain
+    // that times out still reaches server.close() before exit.
+    timeoutMs: config.canary.crashDrainTimeoutMs + 1_000,
+    drain: (kind) => drainServer(kind, { timeoutMs: config.canary.crashDrainTimeoutMs, minWaitMs: 0 }),
+  });
+}
