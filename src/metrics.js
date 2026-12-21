@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import client from 'prom-client';
 
 /**
@@ -250,7 +251,13 @@ export function metricsHandler({ token = '' } = {}) {
   return async (req, res) => {
     if (token) {
       const auth = req.headers.authorization || '';
-      if (auth !== `Bearer ${token}`) {
+      // RFC 7235: the auth scheme is case-insensitive. Compare only the
+      // credential, in constant time (length checked first, as
+      // timingSafeEqual throws on mismatched-length buffers).
+      const match = /^Bearer[ \t]+(.+)$/i.exec(auth);
+      const given = Buffer.from(match ? match[1] : '');
+      const expected = Buffer.from(token);
+      if (!match || given.length !== expected.length || !timingSafeEqual(given, expected)) {
         res.status(401).json({ error: 'unauthorized' });
         return;
       }
