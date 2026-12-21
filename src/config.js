@@ -662,5 +662,21 @@ export const config = Object.freeze({
       max: positiveInt('WEBHOOKS_RATE_LIMIT_MAX', 20),
       windowMs: positiveInt('WEBHOOKS_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
-    // Code minting/redemption and onboarding. Tight on purpose: each
-    // redemption is
+  }),
+
+  // On-call alerting (alerting.js, #639). Unset ALERT_WEBHOOK_URL disables
+  // every alert. alertCooldownMs throttles repeated alerts sharing one key
+  // to one per key per window, with the suppressed count folded into the
+  // next delivered alert. Deliberately not Object.freeze()d, unlike the
+  // blocks above: the alerting tests (and only they) re-point webhookUrl /
+  // thresholds / cooldown per test, which a frozen block made impossible.
+  alerting: {
+    webhookUrl: process.env.ALERT_WEBHOOK_URL || '',
+    treasuryMinUsdc: num(process.env.ALERT_TREASURY_MIN_USDC, null),
+    treasuryMinXlm: num(process.env.ALERT_TREASURY_MIN_XLM, null),
+    treasuryIntervalMs: num(process.env.ALERT_TREASURY_INTERVAL_MS, 5 * 60 * 1000),
+    alertCooldownMs: num(process.env.ALERT_COOLDOWN_MS, 5 * 60 * 1000),
+  },
+});
+
+export default config;
