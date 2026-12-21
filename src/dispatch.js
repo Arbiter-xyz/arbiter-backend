@@ -3,6 +3,7 @@ import { config } from './config.js';
 import { checkRateLimit } from './rateLimit.js';
 import { screenAnswer } from './answerFilter.js';
 import { getPushEligibleWorkerIds, notifyWorker } from './push.js';
+import { sendPushSupplement } from './pushSupplement.js';
 import { getStakeOnChain, touchWorker } from './stellarClient.js';
 import { jobLogger, logger } from './logger.js';
 import { isCollusionSuspended } from './collusion.js';
@@ -581,12 +582,18 @@ export async function broadcast(questionId, questionText, { category, quorumSize
       // but not currently connected — only when the timeout window realistically
       // allows time to notice, tap, and load before the quorum closes (see
       // push.js for the honest tradeoff; short-timeout tiers skip this).
-      if (expiresInMs > 0) {
-        const eligibleIds = await getPushEligibleWorkerIds([...targets].map(([id]) => id));
-        for (const workerId of eligibleIds) {
-          await notifyWorker(workerId, payload);
-        }
-      }
+      // Eligibility is by question category, workers already targeted over
+      // SSE above are excluded, and the gate is PUSH_MIN_TIMEOUT_MS
+      // (config.push.minTimeoutForPushMs), not merely a positive window (#640).
+      await sendPushSupplement({
+        category,
+        expiresInMs,
+        minTimeoutForPushMs: config.push?.minTimeoutForPushMs ?? 20_000,
+        targetIds: targets.map(([id]) => id),
+        payload,
+        getPushEligibleWorkerIds,
+        notifyWorker,
+      });
       span.setStatus({ code: SpanStatusCode.OK });
       return targets.map(([id]) => id);
     } catch (err) {
