@@ -271,11 +271,14 @@ export async function provisionAccount({ creditUsdc = 0 } = {}) {
   const account = await createAccount();
   const creditStroops = BigInt(Math.round(Number(creditUsdc) * 10_000_000));
   if (creditStroops > 0n) {
-    await store.incrBy(`credit:${account.accountId}`, creditStroops);
+    // credit:* balances are plain Numbers everywhere else in billing
+    // (e.g. centsToStroops returns Number); MemoryStore.incrBy throws on
+    // BigInt ("Cannot mix BigInt and other types"), so convert here.
+    await store.incrBy(`credit:${account.accountId}`, Number(creditStroops));
   }
   return {
     accountId: account.accountId,
-    apiKey: account.apiKey,
+    apiKey: account.rawKey,
     credited: stroopsToUsdc(creditStroops),
   };
 }

@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mock } from 'node:test';
 import { requireAdmin } from '../src/adminAuth.js';
-import { listTransactions, listWorkers, listPayers, getFeeRevenue } from '../src/admin.js';
+import { listTransactions, listWorkers, listPayers, getFeeRevenue, provisionAccount } from '../src/admin.js';
+import { store } from '../src/store.js';
 import { createJob } from '../src/jobs.js';
 import { recordOutcome } from '../src/dispatch.js';
 import { recordPayerQuestion } from '../src/payerIndex.js';
@@ -172,4 +173,18 @@ test('checkTreasuryBalance warns and raises one treasury_unreadable alert when t
   await alerting.checkTreasuryBalance();
   assert.equal(unreadableAlerts().length, 1, 'alert should not be re-raised while unreadable');
   assert.equal(unreadableWarnings().length, 1, 'warning should not be repeated while unreadable');
+});
+
+// --- #642: provisionAccount must return the one-time key and credit safely ---
+test('provisionAccount returns a non-empty apiKey', async () => {
+  const result = await provisionAccount();
+  assert.ok(result.accountId);
+  assert.equal(typeof result.apiKey, 'string');
+  assert.ok(result.apiKey.length > 0);
+});
+
+test('provisionAccount({ creditUsdc: 5 }) credits 50,000,000 stroops without throwing', async () => {
+  const result = await provisionAccount({ creditUsdc: 5 });
+  assert.ok(result.apiKey);
+  assert.equal(Number(await store.get(`credit:${result.accountId}`)), 50_000_000);
 });

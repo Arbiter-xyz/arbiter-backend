@@ -208,7 +208,7 @@ function makeStore({ incrByImpl } = {}) {
       if (incrByImpl) return incrByImpl(key, delta);
       return delta;
     },
-    async del(key) {
+    async delete(key) {
       calls.del.push(key);
       return 1;
     },
@@ -219,7 +219,7 @@ test('createInvoiceBilledAccount rejects fractional amounts without creating an 
   let created = 0;
   const createAccount = async () => {
     created += 1;
-    return { accountId: 'acct-1', apiKey: 'key-1' };
+    return { accountId: 'acct-1', rawKey: 'key-1' };
   };
   const store = makeStore();
   const handler = createInvoiceBilledAccount({ createAccount, store });
@@ -234,7 +234,7 @@ test('createInvoiceBilledAccount rejects huge amounts without creating an accoun
   let created = 0;
   const createAccount = async () => {
     created += 1;
-    return { accountId: 'acct-1', apiKey: 'key-1' };
+    return { accountId: 'acct-1', rawKey: 'key-1' };
   };
   const store = makeStore();
   const handler = createInvoiceBilledAccount({ createAccount, store });
@@ -246,7 +246,7 @@ test('createInvoiceBilledAccount rejects huge amounts without creating an accoun
 });
 
 test('createInvoiceBilledAccount rolls back the account when crediting fails', async () => {
-  const createAccount = async () => ({ accountId: 'acct-rollback', apiKey: 'key-rollback' });
+  const createAccount = async () => ({ accountId: 'acct-rollback', rawKey: 'key-rollback' });
   const store = makeStore({
     incrByImpl: async () => {
       throw new Error('INCRBY failed');
@@ -255,6 +255,19 @@ test('createInvoiceBilledAccount rolls back the account when crediting fails', a
   const handler = createInvoiceBilledAccount({ createAccount, store });
   const { req, res, state } = mockProvisionReqRes({ amount: 10 });
   await handler(req, res);
-  assert.deepEqual(store.calls.del, ['credit:acct-rollback']);
+  assert.equal(store.calls.del[0], 'credit:acct-rollback');
+  assert.match(store.calls.del[1], /^apikey:/);
   assert.equal(state.statusCode, 500);
+});
+
+test('createInvoiceBilledAccount returns the one-time rawKey as apiKey (#642)', async () => {
+  const createAccount = async () => ({ accountId: 'acct-ok', rawKey: 'key-ok' });
+  const store = makeStore();
+  const handler = createInvoiceBilledAccount({ createAccount, store });
+  const { req, res, state } = mockProvisionReqRes({ amount: 50_000_000 });
+  await handler(req, res);
+  assert.equal(state.statusCode, 201);
+  assert.equal(state.body.accountId, 'acct-ok');
+  assert.equal(state.body.apiKey, 'key-ok');
+  assert.deepEqual(store.calls.incrBy, [['credit:acct-ok', 50_000_000]]);
 });
