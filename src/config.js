@@ -299,6 +299,20 @@ export const config = Object.freeze({
   openaiApiKey: process.env.OPENAI_API_KEY || '',
   openaiModel: process.env.OPENAI_MODEL || 'gpt-4o',
 
+  // Worker-facing draft suggestions (#647): oracle.js's
+  // shouldDraftSuggestion() spreads this block as its default settings.
+  // Off unless DRAFT_SUGGESTIONS_ENABLED=true (and ANTHROPIC_API_KEY is
+  // set); DRAFT_SUGGESTIONS_TIERS is a comma-separated tier-key list.
+  draftSuggestions: Object.freeze({
+    enabled: process.env.DRAFT_SUGGESTIONS_ENABLED === 'true',
+    tiers: Object.freeze(
+      (process.env.DRAFT_SUGGESTIONS_TIERS || 'standard,express,priority')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  }),
+
   usdc: Object.freeze({
     sacId: process.env.USDC_SAC_ID || '',
     code: process.env.USDC_ASSET_CODE || 'USDC',
