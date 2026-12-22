@@ -2,6 +2,7 @@ import './helpers/webhook-test-env.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import { createHmac } from 'node:crypto';
 import {
   deliverWithRetry,
@@ -260,4 +261,79 @@ test('settlement completes normally, and promptly, even when every delivery fail
   await r.close();
   assert.equal(r.requests.length, 3); // ...and then stop
   assert.equal((await getJob(jobId)).outcome, 'refund_pending_timeout'); // settlement state untouched
+});
+
+// #646 — the socket timeout is only an idle timeout, so a receiver that
+// drips bytes could hold a delivery slot indefinitely, and the response
+// body was drained without bound. postOnce() now enforces an overall
+// deadline and resolves on the status line without reading the body.
+
+test('a receiver dripping response headers is aborted at the overall deadline (#646)', async () => {
+  const sockets = new Set();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    socket.on('error', () => {});
+    socket.once('data', () => {
+      // Status line, then one header byte every 40ms, never completing
+      // the headers: each byte resets an idle timeout, so only an
+      // overall deadline can abort this.
+      socket.write('HTTP/1.1 200 OK\r\n');
+      const drip = setInterval(() => socket.write('x'), 40);
+      socket.on('close', () => clearInterval(drip));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}/hook`;
+  const o = owner();
+  await registerWebhook(o, url);
+  const [target] = await getDeliveryTargets(o);
+
+  const started = Date.now();
+  const result = await deliverWithRetry(target, buildSettlementEvent('646', { status: 'settled' }), {
+    maxAttempts: 1,
+    timeoutMs: 300,
+  });
+  const elapsed = Date.now() - started;
+  for (const socket of sockets) socket.destroy();
+  await new Promise((r) => server.close(r));
+
+  assert.deepEqual(result, { ok: false, attempts: 1, status: null });
+  assert.ok(elapsed >= 250, `aborted too early (${elapsed}ms)`);
+  assert.ok(elapsed < 2000, `dripping receiver held the delivery for ${elapsed}ms`);
+});
+
+test('delivery resolves on the status line without reading a dripping body (#646)', async () => {
+  const sockets = new Set();
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.write('x');
+      // Endless dripping body: delivery must not wait for or drain it.
+      const drip = setInterval(() => res.write('x'), 40);
+      res.on('close', () => clearInterval(drip));
+    });
+  });
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}/hook`;
+  const o = owner();
+  await registerWebhook(o, url);
+  const [target] = await getDeliveryTargets(o);
+
+  const started = Date.now();
+  const result = await deliverWithRetry(target, buildSettlementEvent('646', { status: 'settled' }), {
+    maxAttempts: 1,
+    timeoutMs: 5000,
+  });
+  const elapsed = Date.now() - started;
+  for (const socket of sockets) socket.destroy();
+  await new Promise((r) => server.close(r));
+
+  assert.deepEqual(result, { ok: true, attempts: 1, status: 200 });
+  assert.ok(elapsed < 2000, `delivery waited on the response body (${elapsed}ms)`);
 });

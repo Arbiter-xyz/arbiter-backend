@@ -114,12 +114,27 @@ function guardedLookup(hostname, options, callback) {
   });
 }
 
-/** One HTTP POST. Resolves with the response status; rejects on network
- * error or timeout. The response body is drained and ignored. */
+/** One HTTP POST. Resolves with the response status as soon as the
+ * response headers arrive; rejects on network error or when the overall
+ * deadline passes. The response body is never read.
+ *
+ * The socket `timeout` option alone is only an *idle* timeout: a receiver
+ * that drips one byte every few seconds (slow-loris style) never trips
+ * it, and draining the body with res.resume() reads an unbounded amount.
+ * So an overall deadline timer destroys the request at timeoutMs total,
+ * and the response is destroyed once its status is known (#646). */
 function postOnce(url, body, headers, timeoutMs) {
   return new Promise((resolve, reject) => {
     const target = new URL(url);
     const lib = target.protocol === 'https:' ? https : http;
+    let settled = false;
+    let deadline;
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      fn(value);
+    };
     const req = lib.request(
       target,
       {
@@ -129,13 +144,17 @@ function postOnce(url, body, headers, timeoutMs) {
         timeout: timeoutMs,
       },
       (res) => {
-        res.resume();
-        res.on('end', () => resolve(res.statusCode));
-        res.on('error', reject);
+        const status = res.statusCode;
+        // Status is all delivery needs; do not read the body.
+        res.destroy();
+        settle(resolve, status);
       },
     );
+    deadline = setTimeout(() => {
+      req.destroy(Object.assign(new Error(`timed out after ${timeoutMs}ms`), { code: 'ETIMEDOUT' }));
+    }, timeoutMs);
     req.on('timeout', () => req.destroy(Object.assign(new Error(`timed out after ${timeoutMs}ms`), { code: 'ETIMEDOUT' })));
-    req.on('error', reject);
+    req.on('error', (err) => settle(reject, err));
     req.end(body);
   });
 }
