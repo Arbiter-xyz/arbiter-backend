@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mock } from 'node:test';
 import { requireAdmin } from '../src/adminAuth.js';
-import { listTransactions, listWorkers, listPayers, getFeeRevenue } from '../src/admin.js';
+import { listTransactions, listWorkers, listPayers, getFeeRevenue, generatePostmortem } from '../src/admin.js';
 import { createJob } from '../src/jobs.js';
 import { recordOutcome } from '../src/dispatch.js';
 import { recordPayerQuestion } from '../src/payerIndex.js';
@@ -172,4 +172,21 @@ test('checkTreasuryBalance warns and raises one treasury_unreadable alert when t
   await alerting.checkTreasuryBalance();
   assert.equal(unreadableAlerts().length, 1, 'alert should not be re-raised while unreadable');
   assert.equal(unreadableWarnings().length, 1, 'warning should not be repeated while unreadable');
+});
+
+test('generatePostmortem passes the configured anthropicModel to the client (#648)', async () => {
+  let seen;
+  const client = {
+    messages: {
+      create: async (req) => {
+        seen = req;
+        return { content: [{ type: 'tool_use', name: 'report_postmortem', input: { summary: 'ok' } }] };
+      },
+    },
+  };
+  const out = await generatePostmortem([{ jobId: 'j1', msg: 'boom' }], { client });
+  assert.equal(seen.model, config.anthropicModel);
+  assert.ok(seen.model, 'model id must be defined');
+  assert.equal(out.generated, true);
+  assert.equal(out.summary, 'ok');
 });

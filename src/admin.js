@@ -416,7 +416,7 @@ export function selectIncidentLogs(logs, { from, to, jobId } = {}) {
  * timeout, malformed tool output) it resolves to a clearly-marked fallback
  * so an operator always gets a response and the process never sees an
  * unhandled rejection. */
-export async function generatePostmortem(logs, { from, to, jobId } = {}) {
+export async function generatePostmortem(logs, { from, to, jobId, client: injectedClient } = {}) {
   const selected = selectIncidentLogs(logs, { from, to, jobId });
   const fallback = {
     generated: false,
@@ -427,7 +427,7 @@ export async function generatePostmortem(logs, { from, to, jobId } = {}) {
 
   let client;
   try {
-    client = getClient();
+    client = injectedClient ?? getClient();
   } catch {
     return fallback;
   }
@@ -435,7 +435,7 @@ export async function generatePostmortem(logs, { from, to, jobId } = {}) {
 
   try {
     const message = await client.messages.create({
-      model: config.anthropic.model,
+      model: config.anthropicModel,
       max_tokens: 2048,
       tools: [REPORT_POSTMORTEM_TOOL],
       tool_choice: { type: 'tool', name: REPORT_POSTMORTEM_TOOL.name },
