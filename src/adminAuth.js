@@ -272,7 +272,7 @@ export function createInvoiceBilledAccount({ createAccount, store }) {
       // an uncredited orphan behind. Best-effort: the original error wins.
       try {
         await store.delete(`credit:${account.accountId}`);
-        await store.delete(`apikey:${hashApiKey(account.apiKey)}`);
+        await store.delete(`apikey:${hashApiKey(account.rawKey)}`);
       } catch (cleanupErr) {
         logger.error({ err: cleanupErr, accountId: account.accountId }, 'invoice-billed rollback failed');
       }
@@ -282,7 +282,7 @@ export function createInvoiceBilledAccount({ createAccount, store }) {
     // One-time reveal: the raw key is returned here and nowhere else.
     return res.status(201).json({
       accountId: account.accountId,
-      apiKey: account.apiKey,
+      apiKey: account.rawKey,
       credited: credit,
       billing: 'invoice',
     });
