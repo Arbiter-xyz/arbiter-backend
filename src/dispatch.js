@@ -22,7 +22,15 @@ const workers = new Map(); // workerId -> { res, categories: Set<string>, connec
 // own without a graceful disconnect. When REDIS_URL is unset, MemoryStore's
 // single-process semantics keep this behaving exactly as before.
 const PRESENCE_PREFIX = 'presence:';
+const PRESENCE_INDEX_KEY = PRESENCE_PREFIX + 'index';
 const PRESENCE_TTL_SECONDS = 60;
+// /health and /stats are public and unauthenticated, so presence reads are
+// cached briefly per instance: request volume must not translate into
+// Redis round-trips (issue #641).
+const PRESENCE_CACHE_MS = 1_000;
+const PRESENCE_MGET_BATCH = 500;
+let presenceCache = null; // { at: number, map: Map }
+let presenceInflight = null;
 
 // Per-question quorum collector, also process-local for the same reason.
 // `quorumSize` is the CURRENT target and is mutable: fixed-quorum questions
@@ -239,8 +247,18 @@ function presenceKey(workerId) {
  * ({ categories: string[], connectedAt: number }) covering every instance's
  * connected workers. Falls back to the local `workers` Map when the store has
  * no Redis client (MemoryStore), preserving today's single-process behavior.
+ *
+ * Redis path (issue #641): one HGETALL for the hash, plus — for the
+ * per-worker-key fallback used on Redis without HEXPIRE — one SMEMBERS of
+ * the `presence:index` set maintained by writePresence() and batched MGETs
+ * of its members. No KEYS (O(total keyspace), blocks Redis) and no
+ * per-worker GET round-trips. Results are cached ~1s per instance and
+ * concurrent cache misses coalesce into a single fetch, since this sits
+ * behind public /health and /stats. `clientOverride` exists for tests and
+ * bypasses the cache.
  */
-async function readPresence() {
+export async function readPresence(clientOverride) {
+  if (clientOverride) return fetchPresence(clientOverride);
   const client = store.getClient && store.getClient();
   if (!client) {
     const local = new Map();
@@ -249,6 +267,23 @@ async function readPresence() {
     }
     return local;
   }
+  if (presenceCache && Date.now() - presenceCache.at < PRESENCE_CACHE_MS) {
+    return new Map(presenceCache.map);
+  }
+  if (!presenceInflight) {
+    presenceInflight = fetchPresence(client)
+      .then((map) => {
+        presenceCache = { at: Date.now(), map };
+        return map;
+      })
+      .finally(() => {
+        presenceInflight = null;
+      });
+  }
+  return new Map(await presenceInflight);
+}
+
+async function fetchPresence(client) {
   const raw = await client.hgetall(PRESENCE_PREFIX + 'workers');
   const presence = new Map();
   for (const [workerId, json] of Object.entries(raw || {})) {
@@ -260,18 +295,37 @@ async function readPresence() {
   }
   // Per-worker keys are the fallback for Redis versions without HEXPIRE (see
   // writePresence); they expire natively, so a crashed worker's entry drops
-  // out here without any explicit cleanup.
-  if (client.keys) {
-    const keys = await client.keys(PRESENCE_PREFIX + '*');
-    for (const key of keys || []) {
-      const workerId = key.slice(PRESENCE_PREFIX.length);
-      if (!workerId || workerId === 'workers') continue;
-      const json = await client.get(key);
-      if (!json) continue;
+  // out here without any explicit cleanup. The index set names those keys,
+  // so reading them needs no keyspace scan.
+  if (client.smembers && client.mget) {
+    const memberIds = (await client.smembers(PRESENCE_INDEX_KEY)) || [];
+    const workerIds = memberIds.filter(
+      (workerId) => workerId && workerId !== 'workers' && workerId !== 'index',
+    );
+    const staleIds = [];
+    for (let i = 0; i < workerIds.length; i += PRESENCE_MGET_BATCH) {
+      const batch = workerIds.slice(i, i + PRESENCE_MGET_BATCH);
+      const values = (await client.mget(...batch.map(presenceKey))) || [];
+      batch.forEach((workerId, j) => {
+        const json = values[j];
+        if (!json) {
+          // Per-worker key expired (crash / no heartbeat): prune the index
+          // member so the set cannot grow without bound.
+          staleIds.push(workerId);
+          return;
+        }
+        try {
+          presence.set(workerId, JSON.parse(json));
+        } catch {
+          // Ignore malformed entries rather than failing the whole read.
+        }
+      });
+    }
+    if (staleIds.length && client.srem) {
       try {
-        presence.set(workerId, JSON.parse(json));
+        await client.srem(PRESENCE_INDEX_KEY, ...staleIds);
       } catch {
-        // Ignore malformed entries rather than failing the whole read.
+        // Pruning is best-effort; a later read retries it.
       }
     }
   }
@@ -365,7 +419,11 @@ export async function writePresence(workerId, categories) {
   }
   // Older Redis without HEXPIRE: fall back to a per-worker key carrying the
   // same record, which readPresence() merges in and which expires natively.
+  // Index the workerId so reads can MGET the members instead of scanning
+  // the keyspace with KEYS (issue #641). Set the key before indexing it so
+  // a concurrent reader never sees an index member with no value yet.
   await client.set(presenceKey(workerId), record, 'EX', PRESENCE_TTL_SECONDS);
+  if (client.sadd) await client.sadd(PRESENCE_INDEX_KEY, workerId);
 }
 
 /**
@@ -384,6 +442,7 @@ export async function unregisterWorker(workerId) {
   if (!client) return;
   await client.hdel(PRESENCE_PREFIX + 'workers', workerId);
   if (client.del) await client.del(presenceKey(workerId));
+  if (client.srem) await client.srem(PRESENCE_INDEX_KEY, workerId);
 }
 
 /**

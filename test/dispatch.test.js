@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { context, trace, propagation, ROOT_CONTEXT } from '@opentelemetry/api';
 
 import {
+  readPresence,
   registerCollector,
   getCollector,
   clearCollector,
@@ -63,4 +64,56 @@ test('a valid traceparent round-trips through currentTraceparent', () => {
 test('currentTraceparent returns undefined without an active span', () => {
   const result = context.with(ROOT_CONTEXT, () => currentTraceparent());
   assert.equal(result, undefined);
+});
+
+test('readPresence merges hash + indexed per-worker keys without KEYS or per-worker GETs (#641)', async () => {
+  const calls = { mget: [], srem: [] };
+  const client = {
+    hgetall: async () => ({
+      hashWorker: JSON.stringify({ categories: ['a'], connectedAt: 1 }),
+      broken: 'not-json',
+    }),
+    smembers: async (key) => {
+      assert.equal(key, 'presence:index');
+      return ['w1', 'w2', 'stale', 'workers', ''];
+    },
+    mget: async (...keys) => {
+      calls.mget.push(keys);
+      return [
+        JSON.stringify({ categories: ['b'], connectedAt: 2 }),
+        JSON.stringify({ categories: [], connectedAt: 3 }),
+        null, // expired per-worker key -> pruned from the index
+      ];
+    },
+    srem: async (key, ...members) => {
+      calls.srem.push([key, ...members]);
+    },
+    keys: async () => {
+      throw new Error('KEYS must not be used');
+    },
+    get: async () => {
+      throw new Error('per-worker GET must not be used');
+    },
+  };
+
+  const presence = await readPresence(client);
+
+  assert.deepEqual([...presence.keys()].sort(), ['hashWorker', 'w1', 'w2']);
+  assert.deepEqual(presence.get('w1'), { categories: ['b'], connectedAt: 2 });
+  // One batched MGET for all indexed workers, not one GET per worker.
+  assert.deepEqual(calls.mget, [['presence:w1', 'presence:w2', 'presence:stale']]);
+  // Only the expired member is pruned from the index.
+  assert.deepEqual(calls.srem, [['presence:index', 'stale']]);
+});
+
+test('readPresence tolerates an empty presence index (#641)', async () => {
+  const client = {
+    hgetall: async () => ({}),
+    smembers: async () => [],
+    mget: async () => {
+      throw new Error('MGET must not run with no members');
+    },
+  };
+  const presence = await readPresence(client);
+  assert.equal(presence.size, 0);
 });
