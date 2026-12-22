@@ -467,6 +467,20 @@ function snapshotMinorUnits(snapshot) {
 }
 
 /**
+ * Converts an amount expressed in a currency's minor units (Stripe
+ * amount_total cents; PayPal/Coinbase major amounts scaled by minorUnits)
+ * to stroops, given the snapshotted stroops-per-MAJOR-unit rate.
+ * Dividing by minorUnits is essential: stroopsPerUnit is per major unit,
+ * so multiplying it by a minor-unit amount without dividing over-credits
+ * by exactly minorUnits (100x for USD). Multiplication happens first so
+ * the BigInt division is exact whenever the rate is (USD: 10,000,000
+ * stroops per dollar / 100 = 100,000 stroops per cent).
+ */
+export function stroopsForMinorAmount(stroopsPerUnit, minorAmount, minorUnits) {
+  return (BigInt(stroopsPerUnit) * BigInt(minorAmount)) / BigInt(minorUnits);
+}
+
+/**
  * Stripe processor — the original concrete implementation of the
  * processor-agnostic interface. Behavior is unchanged from before the
  * abstraction: same account creation, same session metadata snapshot, same
@@ -520,6 +534,7 @@ const stripeProcessor = {
         accountId,
         currency: code,
         stroopsPerUnit: String(fiatToStroops(1, code)),
+        minorUnits: String(minorUnits),
         usdPerUnit: String(usdPerUnit),
       },
       success_url: `${successUrl}?apiKey=${rawKey}`,
@@ -547,7 +562,13 @@ const stripeProcessor = {
     const session = event.data.object;
     const { accountId, stroopsPerUnit } = session.metadata || {};
     if (!accountId || !stroopsPerUnit) return null;
-    const stroops = BigInt(stroopsPerUnit) * BigInt(session.amount_total || 0);
+    // amount_total is in minor units (cents); stroopsPerUnit is per major
+    // unit, so convert via the snapshotted minorUnits (see helper).
+    const stroops = stroopsForMinorAmount(
+      stroopsPerUnit,
+      session.amount_total || 0,
+      snapshotMinorUnits(session.metadata),
+    );
     return { id: event.id, type: event.type, accountId, stroops };
   },
 };
@@ -643,7 +664,11 @@ const paypalProcessor = {
     const snapshot = await store.get(`paypal-order:${orderId}`);
     if (!snapshot) return null;
     const minorUnits = snapshotMinorUnits(snapshot);
-    const stroops = BigInt(snapshot.stroopsPerUnit) * BigInt(Math.round(Number(resource.amount?.value || 0) * minorUnits));
+    const stroops = stroopsForMinorAmount(
+      snapshot.stroopsPerUnit,
+      Math.round(Number(resource.amount?.value || 0) * minorUnits),
+      minorUnits,
+    );
     return { id: event.id, type: event.event_type, accountId, stroops };
   },
 };
@@ -721,7 +746,11 @@ const coinbaseProcessor = {
     const snapshot = await store.get(`coinbase-charge:${charge.id}`);
     if (!snapshot) return null;
     const minorUnits = snapshotMinorUnits(snapshot);
-    const stroops = BigInt(snapshot.stroopsPerUnit) * BigInt(Math.round(Number(charge.pricing?.local?.amount || 0) * minorUnits));
+    const stroops = stroopsForMinorAmount(
+      snapshot.stroopsPerUnit,
+      Math.round(Number(charge.pricing?.local?.amount || 0) * minorUnits),
+      minorUnits,
+    );
     return { id: event.id, type: event.event.type, accountId, stroops };
   },
 };

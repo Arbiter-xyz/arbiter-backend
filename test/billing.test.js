@@ -12,6 +12,7 @@ import {
   getProcessor,
   reconcilePendingReservations,
   getPendingReservations,
+  stroopsForMinorAmount,
 } from '../src/billing.js';
 import { createJob } from '../src/jobs.js';
 import { config } from '../src/config.js';
@@ -197,4 +198,20 @@ test('reserveCredit puts the credit back if the reservation record cannot be wri
   }
   assert.equal(await getCreditBalanceStroops(accountId), 100_000_000);
   assert.deepEqual(await pendingFor(accountId), []);
+});
+
+// --- #643: processor parsers must agree on stroops for the same fiat amount ---
+test('stroopsForMinorAmount: $10.00 USD is 100,000,000 stroops for every processor shape', () => {
+  const stroopsPerUnit = '10000000'; // fiatToStroops(1, 'usd'): per MAJOR unit
+  const minorUnits = 100;
+  // Stripe: amount_total is already minor units (1000 cents).
+  assert.equal(stroopsForMinorAmount(stroopsPerUnit, 1000, minorUnits), 100_000_000n);
+  // PayPal/Coinbase: major amount 10.00 scaled to minor units first.
+  assert.equal(
+    stroopsForMinorAmount(stroopsPerUnit, Math.round(10.0 * minorUnits), minorUnits),
+    100_000_000n,
+  );
+  // One cent is exactly 100,000 stroops; zero stays zero.
+  assert.equal(stroopsForMinorAmount(stroopsPerUnit, 1, minorUnits), 100_000n);
+  assert.equal(stroopsForMinorAmount(stroopsPerUnit, 0, minorUnits), 0n);
 });
