@@ -20,9 +20,56 @@ import { createReplicaReadStore } from './replicaStore.js';
  * below as the coordination primitives.
  */
 
-class MemoryStore {
-  constructor() {
+// Exported (like RedisStore below) so the expiry sweep is directly
+// unit-testable without going through the process-wide `store` singleton.
+export class MemoryStore {
+  constructor({ sweepIntervalMs = 60_000, sweepBatchSize = 10_000 } = {}) {
     this.map = new Map();
+    this.sweepBatchSize = sweepBatchSize;
+    this._sweepIterator = null;
+    // Expired entries used to be deleted only when their key happened to
+    // be read again (#645): per-IP rate-limit keys, challenges, presence
+    // keys etc. are typically never read after expiry, so the Map grew
+    // for the life of the process — a slow leak in exactly the mode
+    // (Redis unset/unreachable) this store is the production fallback
+    // for. Sweep periodically instead. unref() so the timer never keeps
+    // an otherwise-idle process alive.
+    this.sweepTimer = sweepIntervalMs > 0
+      ? setInterval(() => this.sweepExpired(), sweepIntervalMs)
+      : null;
+    this.sweepTimer?.unref?.();
+  }
+
+  /** Deletes expired entries, examining at most sweepBatchSize entries
+   * per call so a huge Map can't stall the event loop in one tick. The
+   * iterator is kept across calls, so successive sweeps continue where
+   * the previous one stopped instead of rescanning the head of the Map
+   * (whose entries may never expire) and starving the tail. Returns the
+   * number of entries deleted. */
+  sweepExpired(now = Date.now()) {
+    let deleted = 0;
+    let examined = 0;
+    this._sweepIterator ??= this.map.entries();
+    while (examined < this.sweepBatchSize) {
+      const { value, done } = this._sweepIterator.next();
+      if (done) {
+        this._sweepIterator = null;
+        break;
+      }
+      examined += 1;
+      const [key, entry] = value;
+      if (entry.expiresAt && entry.expiresAt < now) {
+        this.map.delete(key);
+        deleted += 1;
+      }
+    }
+    return deleted;
+  }
+
+  /** Stops the periodic sweep (tests / graceful shutdown). */
+  close() {
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
+    this.sweepTimer = null;
   }
 
   async get(key) {

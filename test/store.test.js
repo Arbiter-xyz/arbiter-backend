@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { store, RedisStore } from '../src/store.js';
+import { store, RedisStore, MemoryStore } from '../src/store.js';
 
 function uniqueKey(prefix) {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -416,4 +416,40 @@ test('job-state transitions remain correct under multi-process contention', { sk
   assert.equal(results.filter((r) => r.transitioned).length, 1);
   const final = await runWorker({ MODE: 'readState', JOB_ID: jobId });
   assert.equal(final.state, 'claimed');
+});
+
+// #645: expired keys that are never read again must still be evicted —
+// before the periodic sweep they accumulated for the life of the process.
+test('MemoryStore sweep evicts expired keys that are never read again', async () => {
+  const mem = new MemoryStore({ sweepIntervalMs: 10 });
+  try {
+    for (let i = 0; i < 1000; i += 1) await mem.set(`ratelimit:${i}`, 1, 5);
+    await mem.set('durable', 'keep');
+    assert.equal(mem.map.size, 1001);
+    // Never read the expiring keys; wait past TTL + a few sweep ticks.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(mem.map.size, 1);
+    assert.equal(await mem.get('durable'), 'keep');
+  } finally {
+    mem.close();
+  }
+});
+
+test('MemoryStore sweep timer does not keep the process alive', () => {
+  const mem = new MemoryStore();
+  try {
+    assert.equal(mem.sweepTimer.hasRef(), false);
+  } finally {
+    mem.close();
+  }
+});
+
+test('MemoryStore sweepExpired is bounded per call and resumes where it stopped', async () => {
+  const mem = new MemoryStore({ sweepIntervalMs: 0, sweepBatchSize: 10 });
+  for (let i = 0; i < 25; i += 1) await mem.set(`k:${i}`, 1, 1);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(mem.sweepExpired(), 10);
+  assert.equal(mem.sweepExpired(), 10);
+  assert.equal(mem.sweepExpired(), 5);
+  assert.equal(mem.map.size, 0);
 });
