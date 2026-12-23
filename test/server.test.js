@@ -1,6 +1,7 @@
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHmac } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Keypair, Transaction } from '@stellar/stellar-sdk';
@@ -68,6 +69,14 @@ describe('CORS and input validation', () => {
   test('CORS reflects the configured allowlist, not a wide-open wildcard', async () => {
     const res = await fetch(`${base}/health`, { headers: { Origin: 'https://allowed.example.com' } });
     assert.equal(res.headers.get('access-control-allow-origin'), 'https://allowed.example.com');
+  });
+
+  test('CORS exposes retry/correlation headers on the allowlist branch', async () => {
+    const res = await fetch(`${base}/health`, { headers: { Origin: 'https://allowed.example.com' } });
+    const exposed = (res.headers.get('access-control-expose-headers') || '').toLowerCase();
+    for (const h of ['retry-after', 'x-request-id', 'x-arbiter-instance-role']) {
+      assert.ok(exposed.includes(h), `missing ${h} in ${exposed}`);
+    }
   });
 
   test('GET /health reports onlineWorkers as a number, not a serialized Promise', async () => {
@@ -934,5 +943,101 @@ describe('auto-withdraw sweep index cap (#724)', () => {
     const known = JSON.parse(await store.get('auto-withdraw-workers') || '[]');
     assert.ok(known.includes(first), 'first worker must not be evicted from the sweep index');
     assert.ok(known.length <= MAX_TRACKED_WORKERS);
+  });
+});
+
+
+describe('CORS exposed headers (wildcard branch)', () => {
+  let server;
+  let base;
+
+  before(async () => {
+    server = startServer({});
+    await server.ready;
+    base = `http://localhost:${server.port}`;
+  });
+
+  after(() => server.child.kill());
+
+  test('cross-origin responses expose the retry/correlation headers', async () => {
+    const res = await fetch(`${base}/health`, { headers: { Origin: 'https://any.example.com' } });
+    assert.equal(res.headers.get('access-control-allow-origin'), '*');
+    const exposed = (res.headers.get('access-control-expose-headers') || '').toLowerCase();
+    for (const h of ['retry-after', 'x-request-id', 'x-arbiter-instance-role']) {
+      assert.ok(exposed.includes(h), `missing ${h} in ${exposed}`);
+    }
+  });
+});
+
+describe('chainRead rate limit on on-chain reads (#742)', () => {
+  let server;
+  let base;
+
+  before(async () => {
+    server = startServer({
+      CHAIN_READ_RATE_LIMIT_MAX: '1',
+      CHAIN_READ_RATE_LIMIT_WINDOW_MS: '60000',
+      SOROBAN_RPC_URL: 'http://127.0.0.1:1',
+    });
+    await server.ready;
+    base = `http://localhost:${server.port}`;
+  });
+
+  after(() => server.child.kill());
+
+  test('a second GET /workers/:address/stake is 429 with Retry-After', async () => {
+    const first = await fetch(`${base}/workers/GWORKER000000000000000000000000000000000000000000000/stake`);
+    assert.notEqual(first.status, 429);
+    const second = await fetch(`${base}/workers/GWORKER000000000000000000000000000000000000000000000/stake`);
+    assert.equal(second.status, 429);
+    assert.ok(Number(second.headers.get('retry-after')) >= 1);
+  });
+});
+
+describe('push route behaviour matches docs/api/push.md (#734)', () => {
+  let server;
+  let base;
+  const address = Keypair.random().publicKey();
+  const secret = 'push-doc-test-secret';
+  const token = (() => {
+    const payload = Buffer.from(JSON.stringify({ address, exp: Date.now() + 600_000, sid: 'doc-test' })).toString('base64url');
+    const mac = createHmac('sha256', secret).update(payload).digest('base64url');
+    return `${payload}.${mac}`;
+  })();
+
+  before(async () => {
+    server = startServer({ SESSION_SECRET: secret, VAPID_PUBLIC_KEY: '', VAPID_PRIVATE_KEY: '' });
+    await server.ready;
+    base = `http://localhost:${server.port}`;
+  });
+
+  after(() => server.child.kill());
+
+  test('subscribe succeeds with VAPID unset and a body token; a header-only token is rejected', async () => {
+    const subscription = { endpoint: 'https://push.example.com/doc-test', keys: { p256dh: 'x', auth: 'y' } };
+    const ok = await fetch(`${base}/workers/${address}/push-subscribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token, subscription }),
+    });
+    assert.equal(ok.status, 200);
+    assert.deepEqual(await ok.json(), { ok: true });
+
+    const headerOnly = await fetch(`${base}/workers/${address}/push-unsubscribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({}),
+    });
+    assert.equal(headerOnly.status, 401);
+  });
+
+  test('unsubscribe succeeds with the body token even with VAPID unset', async () => {
+    const res = await fetch(`${base}/workers/${address}/push-unsubscribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
   });
 });

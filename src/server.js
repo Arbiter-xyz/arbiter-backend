@@ -33,8 +33,9 @@ import { askMetered, getMeteredBalance, depositInstructions } from './metered.js
 import { getLeaderboard } from './leaderboard.js';
 import { getWorkerDashboard } from './workerAnalytics.js';
 import { getGamificationProfile, getXpLeaderboard, badgeCatalog } from './gamification.js';
-import { stroopsToUsdc, resolveTier, MAX_SURGE_MULTIPLIER, parseStroops } from './pricing.js';
-import { checkRateLimit, claudeBudgetSpent, claudeBudgetRemaining, rateLimitKey } from './rateLimit.js';
+import { stroopsToUsdc, resolveTier, MAX_SURGE_MULTIPLIER } from './pricing.js';
+import { checkRateLimit, claudeBudgetSpent, claudeBudgetRemaining } from './rateLimit.js';
+import { cachedChainRead } from './chainReadCache.js';
 import { issueSandboxChallenge, startSandboxFulfillment } from './sandbox.js';
 import { requireAdmin } from './adminAuth.js';
 import {
@@ -198,7 +199,10 @@ app.use(securityHeadersMiddleware());
 // CORS combined with unlimited requests is what makes any-origin request
 // flooding possible in the first place, so this is paired with the rate
 // limiting below, not a substitute for it.
-app.use(cors(config.allowedOrigins.includes('*') ? { origin: '*' } : { origin: config.allowedOrigins }));
+const exposedHeaders = ['Retry-After', 'X-Request-Id', 'X-Arbiter-Instance-Role'];
+app.use(cors(config.allowedOrigins.includes('*')
+  ? { origin: '*', exposedHeaders }
+  : { origin: config.allowedOrigins, exposedHeaders }));
 
 // Canary instances (INSTANCE_ROLE=canary) serve only read-only paths; every
 // other request gets a 503 the traffic splitter routes to the primary. A
@@ -1101,20 +1105,22 @@ app.post('/sponsor/withdraw-balance', rateLimited('sponsor', byIp), async (req, 
 // Worker on-chain balances — accrued earnings and staked bond.
 // ---------------------------------------------------------------------
 
-app.get('/workers/:address/owed', async (req, res) => {
+app.get('/workers/:address/owed', rateLimited('chainRead', byIp), async (req, res) => {
   try {
-    const owedStroops = await getOwedOnChain(req.params.address);
-    res.json({ owedStroops: owedStroops.toString(), owed: stroopsToUsdc(owedStroops) });
+    const owedStroops = await cachedChainRead('owed', req.params.address, async () =>
+      (await getOwedOnChain(req.params.address)).toString());
+    res.json({ owedStroops, owed: stroopsToUsdc(BigInt(owedStroops)) });
   } catch (err) {
     req.log.error({ err }, 'worker owed lookup failed');
     res.status(500).json({ error: err.message });
   }
 });
 
-app.get('/workers/:address/stake', async (req, res) => {
+app.get('/workers/:address/stake', rateLimited('chainRead', byIp), async (req, res) => {
   try {
-    const stakeStroops = await getStakeOnChain(req.params.address);
-    res.json({ stakeStroops: stakeStroops.toString(), stake: stroopsToUsdc(stakeStroops) });
+    const stakeStroops = await cachedChainRead('stake', req.params.address, async () =>
+      (await getStakeOnChain(req.params.address)).toString());
+    res.json({ stakeStroops, stake: stroopsToUsdc(BigInt(stakeStroops)) });
   } catch (err) {
     req.log.error({ err }, 'worker stake lookup failed');
     res.status(500).json({ error: err.message });
