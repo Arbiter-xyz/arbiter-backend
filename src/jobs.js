@@ -86,18 +86,6 @@ export function onJobStatusChange(jobId, listener) {
   };
 }
 
-function notifyJobStatusChange(jobId, job) {
-  const set = jobStatusListeners.get(jobId);
-  if (!set) return;
-  for (const listener of set) {
-    try {
-      listener(job);
-    } catch {
-      // A misbehaving listener must never break the state transition itself.
-    }
-  }
-}
-
 async function indexJob(jobId) {
   const known = (await store.get(JOB_INDEX_KEY)) || [];
   if (known.includes(jobId)) return;
@@ -189,6 +177,14 @@ export async function unescalateItem(kind, id) {
  */
 export async function getEscalatedItems() {
   return (await store.get(ESCALATION_INDEX_KEY)) || [];
+}
+
+/**
+ * Returns a Set of escalated item ids for the given kind.
+ */
+export async function getEscalatedIds(kind) {
+  const items = await getEscalatedItems();
+  return new Set(items.filter((e) => e.kind === kind).map((e) => e.id));
 }
 
 /**

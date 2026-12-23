@@ -405,4 +405,4 @@ curl 'https://api.example.com/teams/team_123/questions?address=G...CALLER&token=
 ## See also
 
 - [Sessions API](./sessions.md) — how to obtain the `address` + `token` used by every route above.
-- [Webhooks API](./webhooks.md) — the payer side uses the same `address` + `token` authentication scheme.
+- [Webhooks API](../../README.md#webhooks) — the payer side uses the same `address` + `token` authentication scheme.

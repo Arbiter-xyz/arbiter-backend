@@ -141,6 +141,20 @@ function compileReadPattern(entry) {
  * list — the canary runbook's sign-off watches it and the endpoint has its
  * own METRICS_TOKEN gate (#740).
  */
+function normalizeCanaryPath(path) {
+  if (!path || path === '/') return '/';
+  return path.replace(/\/+$/, '');
+}
+
+/** `:param` matches one segment; a trailing `/*` matches everything below it. */
+function canaryPathMatches(pattern, path) {
+  const p = normalizeCanaryPath(pattern);
+  if (p.endsWith('/*')) return path.startsWith(p.slice(0, -1));
+  const parts = p.split('/').filter(Boolean);
+  const segments = path.split('/').filter(Boolean);
+  return parts.length === segments.length && parts.every((part, i) => part.startsWith(':') || part === segments[i]);
+}
+
 export function createReadOnlyGate({ role, readPaths = [] }) {
   const patterns = readPaths.map(compileReadPattern);
   return function readOnlyGate(req, res, next) {
@@ -151,8 +165,14 @@ export function createReadOnlyGate({ role, readPaths = [] }) {
     }
     res.set('Retry-After', '1');
     res.set('X-Arbiter-Instance-Role', 'canary');
-    return res.status(503).json({ error: 'this instance is a read-only canary; retry against the primary' });
+    return res
+      .status(503)
+      .json({ error: 'this instance is a read-only canary; retry against the primary' });
   };
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
@@ -208,6 +228,7 @@ export function deploymentFingerprint({ config, instanceId, storeKind, storeReac
   return {
     role: config.canary?.role ?? 'primary',
     instanceId,
+    deploymentProfile: config.deploymentProfile,
     contractId: config.contractId || null,
     contractIds: (config.contracts || []).map((c) => c.id),
     platformAddress: config.platformAddress || null,

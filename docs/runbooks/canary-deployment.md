@@ -10,6 +10,9 @@ Every step has a sign-off criterion: do not advance until it is met.
 It does **not** cover blue-green automation (#90) or giving the canary its own worker pool, which
 needs federated worker pools (#85) first. Until then a canary serves read-only traffic only.
 
+For rotating `SESSION_SECRET` across instances, see
+[`session-secret-rotation.md`](./session-secret-rotation.md).
+
 ## Why a canary needs special handling
 
 Every `resolve()`/`refund()`/`charge()`/`touch()` is signed by the one platform key
@@ -39,7 +42,7 @@ And one for promotion and rollback:
 | Name | Purpose |
 | --- | --- |
 | `INSTANCE_ROLE` | `canary` on the canary service, `primary` (default) everywhere else |
-| `CANARY_READ_PATHS` | GET paths the canary serves; everything else is 503 |
+| `CANARY_READ_PATHS` | GET paths the canary serves; `:param` matches one segment, trailing `/*` matches a subtree, trailing slashes are normalized. `GET /metrics` is always allowed. Everything else is 503 |
 | `SIGNER_LOCK_TTL_MS` / `SIGNER_LOCK_WAIT_MS` | Platform-key lock lease, and how long a call waits for it |
 | `DRAIN_TIMEOUT_MS` | How long a stopping instance keeps running for in-flight questions |
 | `REDIS_URL` | **Must be the same Redis on both instances**: shared state and the signer lock live there |
@@ -75,7 +78,9 @@ Sign-off: preflight exits 0.
 ## Step 3: Shift read traffic
 
 Route a percentage of `GET /leaderboard` and `GET /stats` (and any other `CANARY_READ_PATHS`) to the
-canary in the platform's traffic-splitting config. Route **everything else** to the primary only.
+canary in the platform's traffic-splitting config. Patterns such as `/oracle/:jobId` or `/admin/*` are
+supported; a trailing slash is treated the same as no slash. `GET /metrics` is allowed regardless of
+`CANARY_READ_PATHS` so Prometheus can scrape both instances. Route **everything else** to the primary only.
 Anything misrouted to the canary gets a 503 with `Retry-After: 1` and `X-Arbiter-Instance-Role:
 canary` rather than being processed. `CANARY_READ_PATHS` entries are exact paths, one-segment
 `:param` patterns (e.g. `/oracle/:jobId`) or trailing-`*` prefixes, and a trailing slash is ignored.

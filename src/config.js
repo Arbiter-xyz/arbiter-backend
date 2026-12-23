@@ -17,6 +17,44 @@ function num(value, fallback) {
 }
 
 /**
+ * Parse an env var as a positive integer, falling back when unset or empty.
+ * Throws an Error naming the variable for anything else (0, negatives,
+ * fractions, NaN, non-numeric strings) so a misconfigured rate-limit window
+ * or max fails at startup instead of silently disabling or permanently
+ * locking the limit.
+ */
+export function positiveInt(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new Error(`${name} must be a positive integer, got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+export function normalizedChoice(name, value, fallback, choices) {
+  const normalized = value === undefined || value === '' ? fallback : String(value).trim().toLowerCase();
+  if (!choices.includes(normalized)) {
+    throw new Error(`${name} must be one of ${choices.join(', ')}, got ${JSON.stringify(value)}`);
+  }
+  return normalized;
+}
+
+/**
+ * Parse an env var as a boolean. Unset/empty falls back; 'true'/'1'/'yes'
+ * (case-insensitive) are true, 'false'/'0'/'no' are false, anything else
+ * falls back rather than throwing.
+ */
+export function bool(value, fallback = false) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const normalized = String(value).trim().toLowerCase();
+  if (['true', '1', 'yes', 'on'].includes(normalized)) return true;
+  if (['false', '0', 'no', 'off'].includes(normalized)) return false;
+  return fallback;
+}
+
+/**
  * Parse an env var as a BigInt, accepting only non-negative integers
  * (`/^\d+$/`). Unset/empty falls back; anything else throws an Error naming
  * the variable, so a malformed value fails at startup with a clear message
@@ -29,27 +67,6 @@ export function bigIntEnv(name, fallback = 0n) {
     throw new Error(`${name} must be a non-negative integer, got ${JSON.stringify(raw)}`);
   }
   return BigInt(raw);
-}
-
-function parseAdminCredentials(raw) {
-  // ADMIN_CREDENTIALS is a comma-separated list of `role:hash` pairs, where
-  // `hash` is apiKeyAuth.js's hashApiKey() output for the operator's secret.
-  // Example: ADMIN_CREDENTIALS="readonly:<sha256hex>,full:<sha256hex>"
-  if (!raw) return [];
-  return raw
-    .split(',')
-    .map((entry) => entry.trim())
-    .filter(Boolean)
-    .map((entry) => {
-      const idx = entry.indexOf(':');
-      if (idx === -1) return null;
-      const role = entry.slice(0, idx).trim();
-      const hash = entry.slice(idx + 1).trim();
-      if (role !== 'readonly' && role !== 'full') return null;
-      if (!hash) return null;
-      return { role, hash };
-    })
-    .filter(Boolean);
 }
 
 // Falls back to a random per-process secret if unset — sessions won't
@@ -120,6 +137,11 @@ function rotatedAtMs() {
   return num(process.env.SESSION_SECRET_ROTATED_AT, SESSION_SECRET_ROTATION_STARTED_AT);
 }
 
+// The single implementation of the accepted session-secret list (#728).
+// Computed per call so a rotation (or a test mutating process.env) takes
+// effect immediately. Boundary semantics are inclusive: a token is accepted
+// while `now <= rotatedAt + graceMs`, so the exact deadline is still valid
+// and one millisecond past it is rejected.
 function sessionSecrets(now = Date.now()) {
   const current = activeSessionSecret();
   const previous = previousSessionSecret();
@@ -130,7 +152,7 @@ function sessionSecrets(now = Date.now()) {
     previous &&
     previous !== current &&
     graceMs > 0 &&
-    now - rotatedAt <= graceMs
+    now <= rotatedAt + graceMs
   ) {
     secrets.push(previous);
   }
@@ -217,6 +239,19 @@ const deploymentProfile = process.env.DEPLOYMENT_PROFILE === 'sandbox' ? 'sandbo
 function trustProxy() {
   const n = Number(process.env.TRUST_PROXY);
   return Number.isInteger(n) && n > 0 ? n : false;
+}
+
+// Validates TAX_TIMEZONE as an IANA timezone name via Intl.DateTimeFormat.
+// Unset/empty defaults to 'UTC'; an unrecognized zone throws at startup.
+function taxTimezone() {
+  const raw = (process.env.TAX_TIMEZONE || '').trim();
+  const tz = raw || 'UTC';
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+  } catch {
+    throw new Error(`TAX_TIMEZONE must be a valid IANA timezone name, got ${JSON.stringify(raw)}`);
+  }
+  return tz;
 }
 
 // True when this process looks like a real deployment: NODE_ENV=production
@@ -339,6 +374,16 @@ export const config = Object.freeze({
   // every piece of state is lost on restart.
   redisUrl: process.env.REDIS_URL || '',
 
+  // Postgres store backend (#91, postgresStore.js). When set, durable state
+  // lives in Postgres instead of Redis/in-memory; REDIS_URL, if also set, is
+  // then used only for live-dispatch coordination (presence, pub/sub). Boot
+  // fails if the database is unreachable or not fully migrated
+  // (`npm run db:migrate`) rather than falling back to the in-memory store.
+  databaseUrl: process.env.DATABASE_URL || '',
+  databasePoolMax: num(process.env.DATABASE_POOL_MAX, 10),
+  // How often expired rows are deleted (they're already invisible to reads).
+  databaseExpirySweepMs: num(process.env.DATABASE_EXPIRY_SWEEP_MS, 10 * 60 * 1000),
+
   // Read replica for the admin console's heavy read endpoints (#92, see
   // replicaStore.js). Only admin.js's list/summary reads use it; dispatch,
   // jobs and settlement always read the primary, since they need
@@ -357,6 +402,23 @@ export const config = Object.freeze({
   maxAnswerLength: num(process.env.MAX_ANSWER_LENGTH, 2000),
   maxCategoryLength: num(process.env.MAX_CATEGORY_LENGTH, 64),
   maxWorkerIdLength: num(process.env.MAX_WORKER_ID_LENGTH, 128),
+
+  // Worker-facing draft suggestions (oracle.js shouldDraftSuggestion()).
+  // When enabled and an LLM API key is configured, the worker console can
+  // request a suggested draft answer for a dispatched question. Off by
+  // default; tiers lists the question tiers eligible for suggestions.
+  // Env vars: DRAFT_SUGGESTIONS_ENABLED (bool, default false),
+  // DRAFT_SUGGESTIONS_TIERS (comma-separated tier keys, default
+  // 'standard,express,priority').
+  draftSuggestions: Object.freeze({
+    enabled: bool(process.env.DRAFT_SUGGESTIONS_ENABLED, false),
+    tiers: Object.freeze(
+      (process.env.DRAFT_SUGGESTIONS_TIERS || 'standard,express,priority')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  }),
 
   // Profanity/spam screening of worker answers (answerFilter.js).
   answerFilter: Object.freeze({
@@ -454,6 +516,10 @@ export const config = Object.freeze({
     signerLockWaitMs: num(process.env.SIGNER_LOCK_WAIT_MS, 90_000),
     // On SIGTERM, how long to keep running so in-flight quorums can settle.
     drainTimeoutMs: num(process.env.DRAIN_TIMEOUT_MS, 120_000),
+    // On an unhandled rejection / uncaught exception (#718), the shorter
+    // drain before exit(1). Process state is suspect, so this is a brief
+    // chance for nearly-settled quorums, not a full SIGTERM-style drain.
+    crashDrainTimeoutMs: num(process.env.CRASH_DRAIN_TIMEOUT_MS, 15_000),
   }),
 
   // Cross-instance quorum collection (#160). When more than one backend
@@ -470,11 +536,6 @@ export const config = Object.freeze({
   // shared fake Redis without colliding with a real deployment.
   quorum: Object.freeze({
     channelPrefix: process.env.QUORUM_CHANNEL_PREFIX || 'quorum:answers:',
-    // How long an owning instance waits for a cross-instance answer before
-    // treating the question as orphaned and letting the existing TTL/timeout
-    // path refund it. Bounded by pendingQuestionTtlMs so a dead dispatcher
-    // can never hold a question open longer than the normal pending TTL.
-    answerTimeoutMs: num(process.env.QUORUM_ANSWER_TIMEOUT_MS, 30_000),
   }),
 
   // Comma-separated list of allowed CORS origins, e.g.
@@ -518,19 +579,18 @@ export const config = Object.freeze({
     maxRefundsPerSweep: num(process.env.RECOVERY_MAX_REFUNDS_PER_SWEEP, 50),
   }),
 
-  // Auto-withdraw (autoWithdraw.js): lets a worker opt in to a sweep that
-  // withdraws their Owed balance automatically once it crosses a threshold,
-  // instead of a manual withdraw() every time.
-  autoWithdraw: Object.freeze({
-    // Floor on the threshold a worker can set, so the sweep can't be
-    // configured to fire on dust amounts not worth a network fee.
-    minThresholdStroops: num(process.env.AUTO_WITHDRAW_MIN_THRESHOLD_STROOPS, 10_000_000),
-    // How long a built-but-unsigned withdraw transaction stays valid before
-    // the worker must request a fresh one.
-    pendingTtlMs: num(process.env.AUTO_WITHDRAW_PENDING_TTL_MS, 10 * 60 * 1000),
-    // How often the sweep checks every opted-in worker's Owed balance.
-    sweepIntervalMs: num(process.env.AUTO_WITHDRAW_SWEEP_INTERVAL_MS, 60 * 60 * 1000),
+  // Tax reporting (#722). Tax years and monthly buckets are computed in this
+  // IANA timezone (e.g. 'America/Los_Angeles') rather than UTC. Validated at
+  // startup so a malformed value fails fast instead of silently bucketing
+  // credits into the wrong tax year.
+  tax: Object.freeze({
+    timezone: taxTimezone(),
   }),
+
+  // /health Redis ping timeout (#725). Bounds how long /health waits on
+  // store.client.ping() before reporting storeReachable: false, so a wedged
+  // Redis can't hang the probe.
+  healthStorePingTimeoutMs: num(process.env.HEALTH_STORE_PING_TIMEOUT_MS, 1_000),
 
   // Alert drill only (faultInjection.js). Refused in production by
   // securityPosture.js.
@@ -559,8 +619,8 @@ export const config = Object.freeze({
     })),
 
   worker: Object.freeze({
-    rateLimitMaxConnections: num(process.env.WORKER_RATE_LIMIT_MAX_CONNECTIONS, 5),
-    rateLimitWindowMs: num(process.env.WORKER_RATE_LIMIT_WINDOW_MS, 60_000),
+    rateLimitMaxConnections: positiveInt('WORKER_RATE_LIMIT_MAX_CONNECTIONS', 5),
+    rateLimitWindowMs: positiveInt('WORKER_RATE_LIMIT_WINDOW_MS', 60_000),
     minAnswersBeforeReputationGate: num(process.env.WORKER_MIN_ANSWERS_BEFORE_REPUTATION_GATE, 5),
     minMatchRatio: num(process.env.WORKER_MIN_MATCH_RATIO, 0.2),
     // Once a worker crosses minAnswersBeforeReputationGate (has real accrued
@@ -575,44 +635,83 @@ export const config = Object.freeze({
   // Every one of these endpoints either costs the platform a real network
   // fee per call (/sponsor/*) or writes unbounded state (/oracle), so all
   // get a per-IP rate limit, not just the SSE connection endpoint.
+  //
+  // #729: the old single `push` bucket (10/min) was shared by ~20 unrelated
+  // routes, so a normal worker console session (challenge, session,
+  // push-subscribe, auto-withdraw PUT, tax-profile PUT) burned half the
+  // budget and any office NAT or team admin got 429s on sign-in. Each route
+  // family now has its own bucket and env vars; `push` is subscribe and
+  // unsubscribe only. Defaults keep the same per-family protection while
+  // letting a normal sign-in plus settings flow pass.
   rateLimits: Object.freeze({
     oracle: Object.freeze({
-      max: num(process.env.ORACLE_RATE_LIMIT_MAX, 20),
-      windowMs: num(process.env.ORACLE_RATE_LIMIT_WINDOW_MS, 60_000),
+      max: positiveInt('ORACLE_RATE_LIMIT_MAX', 20),
+      windowMs: positiveInt('ORACLE_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
     sponsor: Object.freeze({
-      max: num(process.env.SPONSOR_RATE_LIMIT_MAX, 10),
-      windowMs: num(process.env.SPONSOR_RATE_LIMIT_WINDOW_MS, 60_000),
+      max: positiveInt('SPONSOR_RATE_LIMIT_MAX', 10),
+      windowMs: positiveInt('SPONSOR_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
     answer: Object.freeze({
-      max: num(process.env.ANSWER_RATE_LIMIT_MAX, 60),
-      windowMs: num(process.env.ANSWER_RATE_LIMIT_WINDOW_MS, 60_000),
+      max: positiveInt('ANSWER_RATE_LIMIT_MAX', 60),
+      windowMs: positiveInt('ANSWER_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
     // Sandbox mode is free (no real payment), so it needs its own — more
     // generous, but still real — limit rather than sharing the paid-flow
     // 'oracle' bucket, and rather than being unlimited.
     sandbox: Object.freeze({
-      max: num(process.env.SANDBOX_RATE_LIMIT_MAX, 30),
-      windowMs: num(process.env.SANDBOX_RATE_LIMIT_WINDOW_MS, 60_000),
+      max: positiveInt('SANDBOX_RATE_LIMIT_MAX', 30),
+      windowMs: positiveInt('SANDBOX_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
+    // Push subscribe/unsubscribe only (#729).
     push: Object.freeze({
-      max: num(process.env.PUSH_RATE_LIMIT_MAX, 10),
-      windowMs: num(process.env.PUSH_RATE_LIMIT_WINDOW_MS, 60_000),
+      max: positiveInt('PUSH_RATE_LIMIT_MAX', 10),
+      windowMs: positiveInt('PUSH_RATE_LIMIT_WINDOW_MS', 60_000),
+    }),
+    // Worker/payer session challenge, exchange and revoke (#729). A normal
+    // sign-in is challenge + exchange (2 calls), so 20/min leaves room for a
+    // couple of re-auths behind one NAT without opening a brute-force door.
+    session: Object.freeze({
+      max: num(process.env.SESSION_RATE_LIMIT_MAX, 20),
+      windowMs: num(process.env.SESSION_RATE_LIMIT_WINDOW_MS, 60_000),
+    }),
+    // Team writes (#729): adding/removing members, role changes, etc.
+    teams: Object.freeze({
+      max: num(process.env.TEAMS_RATE_LIMIT_MAX, 30),
+      windowMs: num(process.env.TEAMS_RATE_LIMIT_WINDOW_MS, 60_000),
+    }),
+    // Worker settings writes (#729): auto-withdraw PUT/DELETE and tax-profile
+    // PUT. Separate from `push` so a settings save never eats the push budget.
+    workerSettings: Object.freeze({
+      max: num(process.env.WORKER_SETTINGS_RATE_LIMIT_MAX, 20),
+      windowMs: num(process.env.WORKER_SETTINGS_RATE_LIMIT_WINDOW_MS, 60_000),
+    }),
+    // /anchor/report (#729).
+    anchor: Object.freeze({
+      max: num(process.env.ANCHOR_RATE_LIMIT_MAX, 10),
+      windowMs: num(process.env.ANCHOR_RATE_LIMIT_WINDOW_MS, 60_000),
     }),
     billing: Object.freeze({
-      max: num(process.env.BILLING_RATE_LIMIT_MAX, 10),
-      windowMs: num(process.env.BILLING_RATE_LIMIT_WINDOW_MS, 60_000),
+      max: positiveInt('BILLING_RATE_LIMIT_MAX', 10),
+      windowMs: positiveInt('BILLING_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
     webhooks: Object.freeze({
-      max: num(process.env.WEBHOOKS_RATE_LIMIT_MAX, 20),
-      windowMs: num(process.env.WEBHOOKS_RATE_LIMIT_WINDOW_MS, 60_000),
+      max: positiveInt('WEBHOOKS_RATE_LIMIT_MAX', 20),
+      windowMs: positiveInt('WEBHOOKS_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
     // Code minting/redemption and onboarding. Tight on purpose: each
     // redemption is a durable write, and onboarding builds a transaction
     // the platform would pay reserves for.
     referrals: Object.freeze({
-      max: num(process.env.REFERRALS_RATE_LIMIT_MAX, 10),
-      windowMs: num(process.env.REFERRALS_RATE_LIMIT_WINDOW_MS, 60_000),
+      max: positiveInt('REFERRALS_RATE_LIMIT_MAX', 10),
+      windowMs: positiveInt('REFERRALS_RATE_LIMIT_WINDOW_MS', 60_000),
+    }),
+    // Public on-chain balance reads (/workers/:address/owed and /stake) run
+    // an RPC simulation per call, so they get their own bucket (#742) —
+    // separate from 'sponsor', which guards fee-paying sponsor endpoints.
+    chainRead: Object.freeze({
+      max: num(process.env.CHAIN_READ_RATE_LIMIT_MAX, 30),
+      windowMs: num(process.env.CHAIN_READ_RATE_LIMIT_WINDOW_MS, 60_000),
     }),
   }),
 
@@ -684,10 +783,6 @@ export const config = Object.freeze({
   // not something to invent ahead of need.
   // Home domain of the SEP-24/SEP-12 fiat anchor (anchorClient.js). Unset
   // disables /anchor/* entirely.
-  anchor: Object.freeze({
-    homeDomain: process.env.ANCHOR_HOME_DOMAIN || '',
-  }),
-
   admin: Object.freeze({
     token: process.env.ADMIN_TOKEN || '',
     // Every accepted /admin/* bearer token (#24): ADMIN_TOKENS (comma-

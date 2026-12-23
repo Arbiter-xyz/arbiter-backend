@@ -271,3 +271,23 @@ test('preflight refuses in-memory stores and two URLs that reach the same instan
   assert.match(problems, /same instance/);
   assert.deepEqual(comparePreflight(fp, null), ['canary /health did not report a deployment fingerprint']);
 });
+
+
+test('a canary always serves GET /metrics even with an empty read-path list', () => {
+  const gate = createReadOnlyGate({ role: 'canary', readPaths: [] });
+  assert.equal(runGate(gate, 'GET', '/metrics').passed, true);
+  assert.equal(runGate(gate, 'GET', '/metrics/').passed, true);
+  const refused = runGate(gate, 'POST', '/metrics');
+  assert.equal(refused.passed, false);
+  assert.equal(refused.res.statusCode, 503);
+});
+
+test('CANARY_READ_PATHS supports :param, trailing-* and trailing-slash normalization', () => {
+  const gate = createReadOnlyGate({ role: 'canary', readPaths: ['/health/', '/oracle/:jobId', '/admin/*'] });
+  assert.equal(runGate(gate, 'GET', '/health').passed, true);
+  assert.equal(runGate(gate, 'GET', '/health/').passed, true);
+  assert.equal(runGate(gate, 'GET', '/oracle/123').passed, true);
+  assert.equal(runGate(gate, 'POST', '/oracle/123/cancel').passed, false);
+  assert.equal(runGate(gate, 'GET', '/admin/workers').passed, true);
+  assert.equal(runGate(gate, 'GET', '/oracle').passed, false);
+});
