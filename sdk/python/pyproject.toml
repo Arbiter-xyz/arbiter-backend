@@ -19,7 +19,7 @@ classifiers = [
 
 [project.optional-dependencies]
 stellar = ["stellar-sdk>=9"]
-dev = ["pytest>=8", "stellar-sdk>=9"]
+dev = ["pytest>=9.2.0", "stellar-sdk>=9"]
 
 [project.urls]
 Source = "https://github.com/Arbiter-xyz/arbiter-backend/tree/main/sdk/python"
