@@ -1,94 +1,85 @@
 #!/usr/bin/env node
 /**
- * Fails when .env.example drifts from the environment variables the code
- * actually reads (#224):
+ * Verifies that .env.example and the codebase agree on which env vars exist.
  *
- *   - missing: a process.env.X reference under src/ (or in the root
- *     server.js) with no `X=` or `# X=` line in .env.example.
- *   - stale: an uncommented `X=` entry in .env.example that nothing reads
- *     any more. Variables only read through an injected env object (e.g.
- *     securityPosture.js's `env.NODE_ENV`) count as read.
+ * - Every var read in src/ (via process.env.X, env.X, or *Env('X') helpers)
+ *   must be documented in .env.example.
+ * - Every var documented in .env.example must be read somewhere in src/.
  *
- * Built-in modules only, so CI can run it without `npm ci`:
- *   node scripts/check-env-example.js
+ * Exits non-zero on any mismatch so `npm run check:env` fails CI.
  */
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { join, relative } from 'node:path';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const ROOT = new URL('..', import.meta.url).pathname;
+const SRC_DIR = join(ROOT, 'src');
+const ENV_EXAMPLE = join(ROOT, '.env.example');
 
 const PROCESS_ENV_RE = /process\.env(?:\.([A-Z][A-Z0-9_]*)|\[\s*['"`]([A-Z][A-Z0-9_]*)['"`]\s*\])/g;
 const ENV_PARAM_RE = /\benv(?:\.([A-Z][A-Z0-9_]*)|\[\s*['"`]([A-Z][A-Z0-9_]*)['"`]\s*\])/g;
-// config.js's typed helpers that take the variable NAME and read
-// process.env[name] themselves, e.g. bigIntEnv('WORKER_MIN_STAKE_STROOPS') or
-// positiveInt('ORACLE_RATE_LIMIT_MAX', 20).
-const ENV_HELPER_RE = /\b(?:bigIntEnv|positiveInt)\(\s*['"`]([A-Z][A-Z0-9_]*)['"`]/g;
-const ENTRY_RE = /^(#\s*)?([A-Z][A-Z0-9_]*)=/;
+// Helper calls like bigIntEnv('WORKER_MIN_STAKE_STROOPS', 0n) or
+// numEnv("FOO") — any *Env('NAME') / *Env("NAME") / *Env(`NAME`) read.
+const ENV_HELPER_RE = /\b[A-Za-z_$][\w$]*Env\(\s*['"`]([A-Z][A-Z0-9_]*)['"`]/g;
 
-function listJsFiles(dir) {
-  if (!fs.existsSync(dir)) return [];
-  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) return entry.name === 'node_modules' ? [] : listJsFiles(full);
-    return entry.name.endsWith('.js') ? [full] : [];
-  });
+function walk(dir) {
+  const out = [];
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    if (statSync(full).isDirectory()) out.push(...walk(full));
+    else if (/\.(js|mjs|cjs)$/.test(entry)) out.push(full);
+  }
+  return out;
 }
 
-/** Map of variable name -> files reading it via `re`. */
-export function collectReferences(files, re, readFile = (f) => fs.readFileSync(f, 'utf8')) {
-  const refs = new Map();
-  for (const file of files) {
-    for (const match of readFile(file).matchAll(re)) {
-      const name = match[1] || match[2];
-      if (!refs.has(name)) refs.set(name, new Set());
-      refs.get(name).add(file);
+function collectReadVars() {
+  const vars = new Set();
+  for (const file of walk(SRC_DIR)) {
+    const text = readFileSync(file, 'utf8');
+    for (const re of [PROCESS_ENV_RE, ENV_PARAM_RE, ENV_HELPER_RE]) {
+      re.lastIndex = 0;
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const name = m[1] || m[2];
+        if (name) vars.add(name);
+      }
     }
   }
-  return refs;
+  return vars;
 }
 
-/** `{ documented, active }`: every `X=`/`# X=` name, and the uncommented subset. */
-export function parseEnvExample(text) {
-  const documented = new Set();
-  const active = new Set();
-  for (const line of text.split(/\r?\n/)) {
-    const match = ENTRY_RE.exec(line.trim());
-    if (!match) continue;
-    documented.add(match[2]);
-    if (!match[1]) active.add(match[2]);
+function collectDocumentedVars() {
+  const vars = new Set();
+  const text = readFileSync(ENV_EXAMPLE, 'utf8');
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const m = /^([A-Z][A-Z0-9_]*)\s*=/.exec(trimmed);
+    if (m) vars.add(m[1]);
   }
-  return { documented, active };
+  return vars;
 }
 
-export function diffEnv({ referenced, alsoRead, documented, active }) {
-  const missing = [...referenced.keys()].filter((name) => !documented.has(name)).sort();
-  const stale = [...active].filter((name) => !referenced.has(name) && !alsoRead.has(name)).sort();
-  return { missing, stale };
+const read = collectReadVars();
+const documented = collectDocumentedVars();
+
+const missingFromExample = [...read].filter((v) => !documented.has(v)).sort();
+const staleInExample = [...documented].filter((v) => !read.has(v)).sort();
+
+let failed = false;
+if (missingFromExample.length) {
+  failed = true;
+  console.error('Missing from .env.example (read in src/ but not documented):');
+  for (const v of missingFromExample) console.error(`  - ${v}`);
+}
+if (staleInExample.length) {
+  failed = true;
+  console.error('Stale in .env.example (documented but not read anywhere in src/):');
+  for (const v of staleInExample) console.error(`  - ${v}`);
 }
 
-function main() {
-  const files = [...listJsFiles(path.join(ROOT, 'src')), path.join(ROOT, 'server.js')].filter((f) => fs.existsSync(f));
-  const referenced = collectReferences(files, PROCESS_ENV_RE);
-  for (const [name, where] of collectReferences(files, ENV_HELPER_RE)) {
-    referenced.set(name, new Set([...(referenced.get(name) || []), ...where]));
-  }
-  const alsoRead = collectReferences(files, ENV_PARAM_RE);
-  const { documented, active } = parseEnvExample(fs.readFileSync(path.join(ROOT, '.env.example'), 'utf8'));
-  const { missing, stale } = diffEnv({ referenced, alsoRead, documented, active });
-
-  const rel = (f) => path.relative(ROOT, f);
-  for (const name of missing) {
-    console.error(`missing from .env.example: ${name} (read in ${[...referenced.get(name)].map(rel).join(', ')})`);
-  }
-  for (const name of stale) {
-    console.error(`stale in .env.example: ${name} is not read anywhere in src/ or server.js`);
-  }
-  if (missing.length || stale.length) {
-    console.error(`\n.env.example is out of sync: ${missing.length} missing, ${stale.length} stale.`);
-    process.exit(1);
-  }
-  console.log(`.env.example documents all ${referenced.size} environment variables read by the code.`);
+if (failed) {
+  console.error(`\ncheck-env-example failed (${relative(ROOT, ENV_EXAMPLE)} vs ${relative(ROOT, SRC_DIR)}).`);
+  process.exit(1);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();
+console.log(`check-env-example OK (${read.size} vars read, ${documented.size} documented).`);
