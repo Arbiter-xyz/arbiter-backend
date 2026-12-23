@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { verifySessionToken } from './workerAuth.js';
+import { verifySession } from './workerAuth.js';
 import { getPayerQuestionIds } from './payerIndex.js';
-import { getKnownWorkerIds, getReputation } from './dispatch.js';
 import { getJob } from './jobs.js';
 import { appendAuditLog } from './auditLog.js';
 
@@ -11,7 +10,7 @@ import { appendAuditLog } from './auditLog.js';
  * v1 is deliberately a ticket-creation API, not real-time chat: a payer or
  * worker opens an authenticated thread about a specific concern (optionally
  * a specific questionId), and admins list/respond/close those tickets. This
- * reuses the existing session-token mechanism (verifySessionToken from
+ * reuses the existing session-token mechanism (verifySession from
  * workerAuth.js) rather than inventing a third identity system, and follows
  * the jobs.js/payerIndex.js indexing convention for durable records.
  */
@@ -114,8 +113,12 @@ export async function createTicket(address, questionId, message, { sessionToken 
     throw err;
   }
 
-  const session = await verifySessionToken(address, sessionToken).catch(() => null);
-  if (!session || session.address !== address) {
+  // verifySession(token) resolves to the authenticated address string, or
+  // null for a missing/invalid/expired/revoked token. (The stateless
+  // verifySessionToken(token) has the same return shape but skips the
+  // revocation check, so authenticated callers must use verifySession.)
+  const sessionAddress = await verifySession(sessionToken).catch(() => null);
+  if (!sessionAddress || sessionAddress !== address) {
     const err = new Error('invalid or missing session token for address');
     err.status = 401;
     throw err;
