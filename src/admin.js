@@ -94,6 +94,36 @@ export const REPORT_POSTMORTEM_TOOL = {
 
 export class AdminQueryError extends Error {}
 
+
+export const ADMIN_PAGE_MAX_LIMIT = 200;
+
+/**
+ * Pure: validates admin listing pagination into `{ limit, offset }`.
+ * Absent values keep the historical defaults (limit 50, offset 0);
+ * anything present must be a base-10 integer with
+ * `1 <= limit <= 200` and `offset >= 0`. Negative, fractional, or
+ * non-numeric values throw AdminQueryError (HTTP 400) instead of
+ * reaching slice(), where limit=-1 returned almost the whole list
+ * and a negative offset read from the end (#649).
+ */
+export function parsePage(query = {}) {
+  const parse = (name, fallback) => {
+    const value = query[name];
+    if (value === undefined || value === null) return fallback;
+    if (typeof value !== 'string' || !/^-?\d+$/.test(value)) {
+      throw new AdminQueryError(`${name} must be an integer`);
+    }
+    return Number(value);
+  };
+  const limit = parse('limit', DEFAULT_LIMIT);
+  const offset = parse('offset', 0);
+  if (limit < 1 || limit > ADMIN_PAGE_MAX_LIMIT) {
+    throw new AdminQueryError(`limit must be between 1 and ${ADMIN_PAGE_MAX_LIMIT}`);
+  }
+  if (offset < 0) throw new AdminQueryError('offset must be at least 0');
+  return { limit, offset };
+}
+
 const TRANSACTION_FILTER_MAX_LENGTH = 128;
 
 function parseFilterTime(value, name) {

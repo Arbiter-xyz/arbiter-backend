@@ -49,6 +49,7 @@ import {
   getReadReplicaStatus,
   getWorkerRisk,
   parseTransactionFilters,
+  parsePage,
   AdminQueryError,
   listCategories,
   createCategoryAdmin,
@@ -1530,24 +1531,35 @@ app.post('/app/answer', rateLimited('answer', byIp), async (req, res) => {
 // Optional filters (#91): ?payer=&status=&outcome=&from=&to= (from
 // inclusive, to exclusive; epoch ms or ISO-8601). See listTransactions().
 app.get('/admin/transactions', requireAdmin, async (req, res) => {
-  const limit = Math.min(Number(req.query.limit) || 50, 200);
-  const offset = Number(req.query.offset) || 0;
+  let page;
   let filters;
   try {
+    page = parsePage(req.query);
     filters = parseTransactionFilters(req.query);
   } catch (err) {
     if (err instanceof AdminQueryError) return res.status(400).json({ error: err.message });
     throw err;
   }
-  res.json(await listTransactions({ limit, offset, ...filters }));
+  res.json(await listTransactions({ ...page, ...filters }));
 });
 
-function adminPage(query) {
-  return { limit: Math.min(Number(query.limit) || 50, 200), offset: Number(query.offset) || 0 };
+// Shared 400 mapping for parsePage() on the paginated admin listings.
+function adminPageOr400(req, res) {
+  try {
+    return parsePage(req.query);
+  } catch (err) {
+    if (err instanceof AdminQueryError) {
+      res.status(400).json({ error: err.message });
+      return null;
+    }
+    throw err;
+  }
 }
 
 app.get('/admin/workers', requireAdmin, async (req, res) => {
-  res.json({ workers: await listWorkers(adminPage(req.query)) });
+  const page = adminPageOr400(req, res);
+  if (!page) return;
+  res.json({ workers: await listWorkers(page) });
 });
 
 // Informational per-worker risk score for the manual review queue (#122).
@@ -1555,7 +1567,9 @@ app.get('/admin/workers', requireAdmin, async (req, res) => {
 mountWorkerRiskRoutes(app, requireAdmin, { getWorkerRisk });
 
 app.get('/admin/payers', requireAdmin, async (req, res) => {
-  res.json({ payers: await listPayers(adminPage(req.query)) });
+  const page = adminPageOr400(req, res);
+  if (!page) return;
+  res.json({ payers: await listPayers(page) });
 });
 
 app.get('/admin/treasury', requireAdmin, async (req, res) => {
