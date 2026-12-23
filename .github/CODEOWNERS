@@ -1,0 +1,22 @@
+# CODEOWNERS — routes PRs touching money, signing, and secret-handling code
+# to the appropriate reviewers. See https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+#
+# NOTE: Team handles below are placeholders and must be confirmed/replaced
+# by a maintainer before merge.
+
+# Default owner for everything in the repo
+*                        @Arbiter-xyz/maintainers
+
+# Settlement, signing, and money-flow code
+/src/stellarClient.js    @Arbiter-xyz/settlement
+/src/sponsor.js          @Arbiter-xyz/settlement
+/src/oracle.js           @Arbiter-xyz/settlement
+/src/billing.js          @Arbiter-xyz/settlement
+/src/disasterRecovery.js @Arbiter-xyz/settlement
+
+# Security-sensitive code (auth and webhook secrets)
+/src/adminAuth.js        @Arbiter-xyz/security
+/src/webhooks.js         @Arbiter-xyz/security
+
+# CI / repo configuration
+/.github/                @Arbiter-xyz/maintainers
