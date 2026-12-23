@@ -509,8 +509,15 @@ export const config = Object.freeze({
   // or any productionSignals()) so a deployment that forgets LOG_FORMAT
   // still emits parseable logs; 'pretty' everywhere else. An explicit
   // LOG_FORMAT always wins.
-  logFormat: process.env.LOG_FORMAT || (isProductionLike() ? 'json' : 'pretty'),
-  logLevel: process.env.LOG_LEVEL || 'info',
+  logFormat: (process.env.LOG_FORMAT || (isProductionLike() ? 'json' : 'pretty')).toLowerCase(),
+  logLevel: (() => {
+    const raw = (process.env.LOG_LEVEL || 'info').toLowerCase();
+    const allowed = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'];
+    if (!allowed.includes(raw)) {
+      throw new Error(`LOG_LEVEL must be one of ${allowed.join(', ')} (got: ${process.env.LOG_LEVEL})`);
+    }
+    return raw;
+  })(),
 
   // Prometheus scrape endpoint (metrics.js) and the probes behind its gauges
   // (healthProbes.js). METRICS_TOKEN unset = /metrics is open, which is the
