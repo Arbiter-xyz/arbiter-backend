@@ -50,6 +50,13 @@ import {
   getWorkerRisk,
   parseTransactionFilters,
   AdminQueryError,
+  listCategories,
+  createCategoryAdmin,
+  deleteCategoryAdmin,
+  listAllFlags,
+  getFeatureFlag,
+  setFeatureFlag,
+  deleteFeatureFlag,
 } from './admin.js';
 import { mountWorkerRiskRoutes } from './workerRisk.js';
 import { listPaymentReversals } from './paymentReversals.js';
@@ -1634,6 +1641,81 @@ app.post('/admin/collusion/clear', requireAdmin, async (req, res) => {
   const cleared = await clearPairFlag(workers[0], workers[1], { note });
   if (!cleared) return res.status(404).json({ error: 'no flag recorded for this pair' });
   res.json(cleared);
+});
+
+// Category taxonomy management (#118): CRUD operations for the optional
+// configurable category list. When empty, dispatch falls back to free-text
+// categories (backward compatible). When configured, all worker-registered
+// and payer-submitted categories are validated against this taxonomy.
+app.get('/admin/categories', requireAdmin, async (req, res) => {
+  res.json(await listCategories());
+});
+
+app.post('/admin/categories', requireAdmin, async (req, res) => {
+  const { category } = req.body || {};
+  if (!category || typeof category !== 'string' || !category.trim()) {
+    return res.status(400).json({ error: 'category must be a non-empty string' });
+  }
+  try {
+    res.status(201).json(await createCategoryAdmin(category));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/admin/categories/:category', requireAdmin, async (req, res) => {
+  try {
+    res.json(await deleteCategoryAdmin(req.params.category));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Feature flag management (#88): CRUD operations for gradual rollout of
+// routing/pricing behavior changes. Flags use deterministic hash-based
+// rollout (same targeting key always gets same treatment) with bounded
+// evaluation timeout, ensuring no unbounded latency impact on request paths.
+app.get('/admin/flags', requireAdmin, async (req, res) => {
+  res.json(await listAllFlags());
+});
+
+app.get('/admin/flags/:name', requireAdmin, async (req, res) => {
+  try {
+    res.json(await getFeatureFlag(req.params.name));
+  } catch (err) {
+    res.status(404).json({ error: err.message });
+  }
+});
+
+app.post('/admin/flags', requireAdmin, async (req, res) => {
+  const { name, enabled, default: defaultValue, rolloutPercentage } = req.body || {};
+  if (!name || typeof name !== 'string') {
+    return res.status(400).json({ error: 'name must be a non-empty string' });
+  }
+  try {
+    const flag = await setFeatureFlag(name, { enabled, default: defaultValue, rolloutPercentage });
+    res.status(201).json(flag);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.put('/admin/flags/:name', requireAdmin, async (req, res) => {
+  const { enabled, default: defaultValue, rolloutPercentage } = req.body || {};
+  try {
+    const flag = await setFeatureFlag(req.params.name, { enabled, default: defaultValue, rolloutPercentage });
+    res.json(flag);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/admin/flags/:name', requireAdmin, async (req, res) => {
+  try {
+    res.json(await deleteFeatureFlag(req.params.name));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
 });
 
 // ---------------------------------------------------------------------
