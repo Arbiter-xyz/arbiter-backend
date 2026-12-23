@@ -3,6 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "description": "Dispatch, settlement, and billing backend",
+  "private": true,
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",

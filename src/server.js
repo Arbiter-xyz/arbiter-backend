@@ -27,7 +27,7 @@ import {
   feeBumpWithdrawBalance,
 } from './sponsor.js';
 import { getStashedQuestion, nextQuestionId } from './pendingQuestions.js';
-import { validateQuestion } from './questionValidation.js';
+import { validateQuestion, validateAnswer } from './questionValidation.js';
 import { getOwedOnChain, getStakeOnChain, getLatestLedgerSequence, isInsufficientBalanceError } from './stellarClient.js';
 import { askMetered, getMeteredBalance, depositInstructions } from './metered.js';
 import { getLeaderboard } from './leaderboard.js';
@@ -1486,11 +1486,11 @@ app.post('/app/answer', rateLimited('answer', byIp), async (req, res) => {
   if (!questionId || !workerId || typeof answer !== 'string') {
     return res.status(400).json({ error: 'questionId, workerId, and answer are required' });
   }
-  if (answer.replace(/[\s\u200B-\u200D\uFEFF]/g, '') === '') {
-    return res.status(400).json({ error: 'answer must not be blank' });
-  }
-  if (answer.length > config.maxAnswerLength) {
-    return res.status(400).json({ error: `answer must be at most ${config.maxAnswerLength} characters` });
+  const answerError = validateAnswer(answer);
+  if (answerError) {
+    // Blank answers never reach submitAnswer — an empty string must not be
+    // able to fill a quorum slot (#738).
+    return res.status(400).json({ error: answerError });
   }
   if (requiresAuth(workerId) && (await verifySession(token)) !== workerId) {
     return res.status(401).json({ error: 'a valid session token for this address is required — see POST /workers/:address/session' });
