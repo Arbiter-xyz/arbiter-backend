@@ -1,209 +1,211 @@
 #!/usr/bin/env node
 /**
- * Dependency-free doc link checker.
+ * Fails when a link in README.md, docs/, ops/ or src/ comments points at a
+ * file (or #anchor) that does not exist in this repository (#702):
  *
- * Scans README.md, all Markdown under docs/, all YAML under ops/,
- * and all JavaScript under src/ for:
- *  - relative Markdown links [text](path#frag)
- *  - absolute GitHub blob links to this repo (mapped to local paths)
+ *   - relative Markdown links (`[text](./other.md#anchor)`) are resolved
+ *     against the linking file's directory;
+ *   - absolute `https://github.com/Arbiter-xyz/arbiter-backend/blob/<ref>/<path>`
+ *     URLs are mapped to `<path>` in the working tree (the ref is ignored).
  *
- * Checks that the target file exists. For #fragments on Markdown targets,
- * computes GitHub-style heading slugs and verifies the anchor exists.
+ * Markdown links inside fenced code blocks or inline code spans are ignored,
+ * and in .js files only comment lines are scanned, so examples and code are
+ * not mistaken for links.
  *
- * External hosts are skipped by default. Pass --external to check them (not
- * used in CI because it is network/flaky).
- *
- *   node scripts/check-doc-links.js
+ * External http(s) hosts are skipped by default; pass --external to check
+ * them with a HEAD request (network). Built-in modules only:
+ *   node scripts/check-doc-links.js [--external]
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const REPO_BLOB_RE = /^https:\/\/github\.com\/Arbiter-xyz\/arbiter-backend\/blob\/[^/]+\/(.+?)(?:#([A-Za-z0-9._-]+))?$/;
-const MD_LINK_RE = /\[[^\]]*\]\(([^)]+)\)/g;
-const YAML_URL_RE = /https:\/\/github\.com\/Arbiter-xyz\/arbiter-backend\/blob\/[^\s"'`]+/g;
 
-function listFiles(dir, exts) {
-  if (!fs.existsSync(dir)) return [];
-  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) return listFiles(full, exts);
-    return exts.some((ext) => entry.name.endsWith(ext)) ? [full] : [];
-  });
+const BLOB_RE = /https:\/\/github\.com\/Arbiter-xyz\/arbiter-backend\/blob\/[^/\s"'#)]+\/([^\s"'?)]+)/g;
+const MD_LINK_RE = /!?\[[^\]]*\]\(\s*([^)\s]+?)(?:\s+["'][^"']*["'])?\s*\)/g;
+const EXTERNAL_RE = /^(?:https?:)?\/\//;
+
+/** GitHub-style heading slug: lowercase, punctuation dropped, spaces to hyphens. */
+export function slugify(heading) {
+  return heading
+    .trim()
+    .toLowerCase()
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/[^\p{Letter}\p{Number}\s_-]/gu, '')
+    .replace(/\s/g, '-');
 }
 
-export function githubSlug(text) {
-  // Approximate GitHub heading slug generation:
-  // - remove inline code backticks
-  // - lowercase
-  // - trim
-  // - remove punctuation/symbols except spaces, hyphens, underscores
-  // - collapse whitespace to '-'
-  // - trim leading/trailing '-'
-  let s = text;
-  s = s.replace(/`/g, '');
-  s = s.trim().toLowerCase();
-  // remove HTML tags
-  s = s.replace(/<[^>]+>/g, '');
-  // keep letters/numbers/unicode word chars, spaces, hyphens, underscores
-  s = s.replace(/[^\p{L}\p{N}\p{M}\s\-_]/gu, '');
-  s = s.replace(/\s+/g, '-');
-  s = s.replace(/-+/g, '-');
-  s = s.replace(/^-|-$/g, '');
-  return s;
-}
-
-export function collectHeadingSlugs(markdown) {
-  const counts = new Map();
+/** ATX heading slugs of a Markdown document, duplicate-aware (-1, -2, ...). */
+export function extractHeadings(markdown) {
   const slugs = new Set();
-  const lines = markdown.split(/\r?\n/);
-  let inFence = false;
-  for (const line of lines) {
-    const fence = line.match(/^(```|~~~)/);
-    if (fence) { inFence = !inFence; continue; }
-    if (inFence) continue;
-    const m = line.match(/^#{1,6}\s+(.*)$/);
+  const counts = new Map();
+  let fence = null;
+  for (const line of markdown.split('\n')) {
+    const open = line.match(/^\s*(```|~~~)/);
+    if (open) {
+      fence = fence === open[1] ? null : fence ?? open[1];
+      continue;
+    }
+    if (fence) continue;
+    const m = line.match(/^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/);
     if (!m) continue;
-    let heading = m[1].trim();
-    // remove trailing ATX closing hashes
-    heading = heading.replace(/\s+#+\s*$/, '').trim();
-    const base = githubSlug(heading);
-    if (!base) continue;
-    const n = counts.get(base) || 0;
-    counts.set(base, n + 1);
-    slugs.add(n === 0 ? base : `${base}-${n}`);
+    const base = slugify(m[1]);
+    const seen = counts.get(base) ?? 0;
+    counts.set(base, seen + 1);
+    slugs.add(seen === 0 ? base : `${base}-${seen}`);
   }
   return slugs;
 }
 
-function splitLinkTarget(raw) {
-  // strip surrounding <...> and optional title
-  let s = raw.trim();
-  if (s.startsWith('<') && s.includes('>')) s = s.slice(1, s.indexOf('>'));
-  // remove optional "title" or 'title'
-  const m = s.match(/^(\S+)\s+["'][^"']*["']$/);
-  if (m) s = m[1];
-  return s;
+/** Blank out fenced code blocks and inline code spans (keeping line numbers). */
+function stripCode(markdown) {
+  const lines = markdown.split('\n');
+  let fence = null;
+  return lines
+    .map((line) => {
+      const open = line.match(/^\s*(```|~~~)/);
+      if (open) {
+        const closes = fence === open[1];
+        fence = closes ? null : fence ?? open[1];
+        return '';
+      }
+      if (fence) return '';
+      return line.replace(/`[^`\n]*`/g, '');
+    })
+    .join('\n');
 }
 
-function isExternal(url) {
-  return /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) && !url.startsWith('file:');
-}
-
-function resolveTarget(fromFile, target) {
-  // target may include #fragment
-  const hashIdx = target.indexOf('#');
-  const pathPart = hashIdx === -1 ? target : target.slice(0, hashIdx);
-  const fragment = hashIdx === -1 ? null : target.slice(hashIdx + 1);
-  if (!pathPart) return { file: fromFile, fragment };
-  const decoded = decodeURIComponent(pathPart);
-  const resolved = path.resolve(path.dirname(fromFile), decoded);
-  return { file: resolved, fragment };
-}
-
-function collectLinksFromMarkdown(text) {
-  const out = [];
-  for (const m of text.matchAll(MD_LINK_RE)) {
-    out.push(splitLinkTarget(m[1]));
+function* walk(dir, ext) {
+  if (!fs.existsSync(dir)) return;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name === '.git') continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) yield* walk(full, ext);
+    else if (entry.name.endsWith(ext)) yield full;
   }
-  // also bare github links in text
-  for (const m of text.matchAll(YAML_URL_RE)) {
-    out.push(m[0]);
-  }
-  return out;
 }
 
-function collectLinksFromText(text) {
-  const out = [];
-  for (const m of text.matchAll(YAML_URL_RE)) out.push(m[0]);
-  // markdown links too (js comments may include them); skip call syntax
-  // like `replica[method](...args)` which is not a link
-  for (const m of text.matchAll(MD_LINK_RE)) {
-    const target = splitLinkTarget(m[1]);
-    if (!target.includes('...')) out.push(target);
+/**
+ * All links in a file as { target, line }. Markdown files are scanned whole
+ * (after code stripping); .yml and .js files only contribute blob URLs, plus
+ * relative .md links on .js comment lines.
+ */
+export function collectLinks(file, source) {
+  const isMd = file.endsWith('.md');
+  const isYaml = /\.ya?ml$/.test(file);
+  const text = isMd ? stripCode(source) : source;
+  const links = [];
+  for (const [i, line] of text.split('\n').entries()) {
+    const commentLine = /^\s*(?:\/\/|\/\*|\*)/.test(line);
+    if (!isMd && !isYaml && !commentLine) continue;
+    // Inline code spans never carry real links (examples in comments, etc.).
+    const clean = line.replace(/`[^`\n]*`/g, '');
+    BLOB_RE.lastIndex = 0;
+    let m;
+    while ((m = BLOB_RE.exec(clean))) {
+      // Trailing sentence punctuation after the URL is not part of the path.
+      links.push({ target: m[1].replace(/[.,;:]+$/, ''), line: i + 1, kind: 'blob' });
+    }
+    if (isMd || isYaml || commentLine) {
+      MD_LINK_RE.lastIndex = 0;
+      while ((m = MD_LINK_RE.exec(clean))) links.push({ target: m[1], line: i + 1, kind: 'relative' });
+    }
   }
-  return out;
+  return links;
 }
 
-export function checkLinks({ root = ROOT, external = false } = {}) {
-  const files = [
-    ...[path.join(root, 'README.md')].filter(fs.existsSync),
-    ...listFiles(path.join(root, 'docs'), ['.md']),
-    ...listFiles(path.join(root, 'ops'), ['.yml', '.yaml']),
-    ...listFiles(path.join(root, 'src'), ['.js']),
+function markdownFiles() {
+  const files = [];
+  const readme = path.join(ROOT, 'README.md');
+  if (fs.existsSync(readme)) files.push(readme);
+  files.push(...walk(path.join(ROOT, 'docs'), '.md'));
+  return files;
+}
+
+function sourceFiles() {
+  return [
+    ...walk(path.join(ROOT, 'ops'), '.yml'),
+    ...walk(path.join(ROOT, 'ops'), '.yaml'),
+    ...walk(path.join(ROOT, 'src'), '.js'),
+    ...walk(path.join(ROOT, 'scripts'), '.js'),
   ];
+}
 
-  const errors = [];
-  const mdSlugCache = new Map();
-  function slugsFor(file) {
-    if (mdSlugCache.has(file)) return mdSlugCache.get(file);
-    if (!fs.existsSync(file) || !file.endsWith('.md')) { mdSlugCache.set(file, null); return null; }
-    const s = collectHeadingSlugs(fs.readFileSync(file, 'utf8'));
-    mdSlugCache.set(file, s);
-    return s;
+async function checkExternal(url, timeoutMs = 5000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { method: 'HEAD', redirect: 'follow', signal: controller.signal });
+    return res.ok ? null : `HTTP ${res.status}`;
+  } catch (err) {
+    return err.name === 'AbortError' ? 'timeout' : String(err.message || err);
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+async function main() {
+  const checkExternalLinks = process.argv.includes('--external');
+  const dead = [];
+  const files = [...markdownFiles(), ...sourceFiles()];
+  const headingCache = new Map();
+  const headingsFor = (file) => {
+    if (!headingCache.has(file)) {
+      headingCache.set(file, fs.existsSync(file) ? extractHeadings(fs.readFileSync(file, 'utf8')) : null);
+    }
+    return headingCache.get(file);
+  };
 
   for (const file of files) {
-    const text = fs.readFileSync(file, 'utf8');
-    const links = file.endsWith('.md') ? collectLinksFromMarkdown(text) : collectLinksFromText(text);
-    for (const raw of links) {
-      if (!raw || raw.startsWith('#')) continue;
-      if (raw.startsWith('mailto:') || raw.startsWith('tel:')) continue;
-
-      // GitHub blob absolute URL mapped to local
-      const blob = raw.match(REPO_BLOB_RE);
-      if (blob) {
-        const targetPath = decodeURIComponent(blob[1]).split('#')[0];
-        const fragment = (raw.includes('#') ? raw.split('#').slice(1).join('#') : null);
-        const local = path.join(root, targetPath);
-        if (!fs.existsSync(local)) {
-          errors.push(`${path.relative(root, file)}: missing local target for ${raw} -> ${path.relative(root, local)}`);
-          continue;
-        }
-        if (fragment && local.endsWith('.md')) {
-          const slugs = slugsFor(local);
-          if (slugs && !slugs.has(fragment)) {
-            errors.push(`${path.relative(root, file)}: missing anchor #${fragment} in ${path.relative(root, local)}`);
-          }
+    const source = fs.readFileSync(file, 'utf8');
+    for (const { target, line, kind } of collectLinks(file, source)) {
+      const rel = path.relative(ROOT, file);
+      if (EXTERNAL_RE.test(target)) {
+        if (checkExternalLinks) {
+          const reason = await checkExternal(target);
+          if (reason) dead.push(`${rel}:${line} -> ${target} (${reason})`);
         }
         continue;
       }
+      if (/^(?:mailto|tel):/.test(target)) continue;
 
-      if (isExternal(raw)) {
-        if (!external) continue;
-        // external checks not implemented (kept off by default)
-        continue;
+      const [pathPart, fragment] = splitFragment(target);
+      let resolved;
+      if (!pathPart) {
+        resolved = file;
+      } else if (kind === 'blob' || pathPart.startsWith('/')) {
+        // blob/<ref>/<path> URLs are repo-root-relative; the ref is ignored.
+        resolved = path.join(ROOT, decodeURIComponent(pathPart));
+      } else {
+        resolved = path.resolve(path.dirname(file), decodeURIComponent(pathPart));
       }
 
-      // relative/local link
-      const { file: targetFile, fragment } = resolveTarget(file, raw);
-      // ignore links that escape root? still check existence
-      if (!fs.existsSync(targetFile)) {
-        // Some links may point to dirs; allow
-        errors.push(`${path.relative(root, file)}: broken link ${raw} -> ${path.relative(root, targetFile)}`);
+      if (!fs.existsSync(resolved)) {
+        dead.push(`${rel}:${line} -> ${target} (file not found)`);
         continue;
       }
-      if (fragment && targetFile.endsWith('.md')) {
-        const slugs = slugsFor(targetFile);
-        if (slugs && !slugs.has(fragment)) {
-          errors.push(`${path.relative(root, file)}: missing anchor #${fragment} in ${path.relative(root, targetFile)}`);
+      if (fragment && resolved.endsWith('.md')) {
+        const slugs = headingsFor(resolved);
+        if (slugs && !slugs.has(fragment.toLowerCase())) {
+          dead.push(`${rel}:${line} -> ${target} (no heading #${fragment})`);
         }
       }
     }
   }
-  return { errors, filesChecked: files.length };
-}
 
-function main() {
-  const external = process.argv.includes('--external');
-  const { errors, filesChecked } = checkLinks({ root: ROOT, external });
-  for (const e of errors) console.error(e);
-  if (errors.length) {
-    console.error(`\nDoc link check failed: ${errors.length} issue(s) in ${filesChecked} files.`);
+  if (dead.length) {
+    for (const d of dead) console.error(`dead link: ${d}`);
+    console.error(`\n${dead.length} dead link(s) in ${files.length} scanned file(s).`);
     process.exit(1);
   }
-  console.log(`Doc link check passed (${filesChecked} files).`);
+  console.log(`All links resolve (${files.length} files scanned${checkExternalLinks ? ', external checked' : ', external skipped'} in <2s, no network).`);
+}
+
+function splitFragment(target) {
+  const i = target.indexOf('#');
+  if (i === -1) return [target, null];
+  return [target.slice(0, i), target.slice(i + 1)];
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();

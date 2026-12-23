@@ -1,34 +1,48 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
+import { spawnSync } from 'node:child_process';
 import path from 'node:path';
-import { githubSlug, collectHeadingSlugs, checkLinks } from '../scripts/check-doc-links.js';
+import { fileURLToPath } from 'node:url';
+import { slugify, extractHeadings, collectLinks } from '../scripts/check-doc-links.js';
 
-test('githubSlug handles backticks, punctuation, and spacing', () => {
-  assert.equal(githubSlug('`GET /admin/fees`'), 'get-adminfees');
-  assert.equal(githubSlug('Hello, World!'), 'hello-world');
-  assert.equal(githubSlug('  Spaced   Out  '), 'spaced-out');
-  assert.equal(githubSlug('A_B-C'), 'a_b-c');
-  assert.equal(githubSlug('What to do when...'), 'what-to-do-when');
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+test('every link in the repo resolves (files and #anchors)', () => {
+  const result = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'check-doc-links.js')], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
-test('collectHeadingSlugs dedupes repeated headings like GitHub', () => {
-  const md = '# Title\n## Foo\n## Foo\n### Foo\n';
-  const slugs = collectHeadingSlugs(md);
-  assert.ok(slugs.has('title'));
-  assert.ok(slugs.has('foo'));
-  assert.ok(slugs.has('foo-1'));
-  assert.ok(slugs.has('foo-2'));
+test('slugify drops backticks and punctuation, lowercases, spaces to hyphens', () => {
+  assert.equal(slugify('Use `GET /v1` now!'), 'use-get-v1-now');
+  assert.equal(slugify('Arbiter High Error Rate (5xx)'), 'arbiter-high-error-rate-5xx');
+  assert.equal(slugify('ArbiterBackendDown'), 'arbiterbackenddown');
+  assert.equal(slugify('escrow: stranded?'), 'escrow-stranded');
 });
 
-test('checkLinks flags missing relative link and missing anchor', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'doclinks-'));
-  fs.mkdirSync(path.join(root, 'docs'), { recursive: true });
-  fs.writeFileSync(path.join(root, 'README.md'), '[ok](docs/a.md)\n[bad](docs/missing.md)\n[anch](docs/a.md#nope)\n');
-  fs.writeFileSync(path.join(root, 'docs/a.md'), '# Hello\n\nSee [self](#hello).\n');
-  const { errors } = checkLinks({ root });
-  assert.ok(errors.some((e) => e.includes('missing.md')));
-  assert.ok(errors.some((e) => e.includes('#nope')));
-  assert.ok(!errors.some((e) => e.includes('docs/a.md)'))); // valid file link
+test('extractHeadings ignores fenced code and suffixes duplicate slugs', () => {
+  const md = [
+    '# Title',
+    '## The `store` metric',
+    '```bash',
+    '# not a heading](./nope.md)',
+    '```',
+    '## The store metric',
+    '### Deep',
+  ].join('\n');
+  assert.deepEqual([...extractHeadings(md)], ['title', 'the-store-metric', 'the-store-metric-1', 'deep']);
+});
+
+test('collectLinks finds blob URLs and relative links with line numbers', () => {
+  const md = [
+    'see [other](./other.md#part) and <https://example.com/x>',
+    '```',
+    '[ignored](./gone.md)',
+    '```',
+    '`[also](./ignored.md)`',
+    'blob: https://github.com/Arbiter-xyz/arbiter-backend/blob/main/docs/a.md#b',
+  ].join('\n');
+  assert.deepEqual(collectLinks('README.md', md), [
+    { target: './other.md#part', line: 1, kind: 'relative' },
+    { target: 'docs/a.md#b', line: 6, kind: 'blob' },
+  ]);
 });
