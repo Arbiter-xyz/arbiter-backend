@@ -25,6 +25,9 @@ jobs:
         with:
           node-version: 22
       - run: npm run check:env
+      # Every relative link and same-repo blob URL in README/docs/ops must
+      # resolve to a real file and #anchor (#702). Also dependency-free.
+      - run: npm run check:docs
       - name: Parse every file under src/
         run: |
           status=0
@@ -33,7 +36,7 @@ jobs:
           done
           exit $status
       - name: Unit tests for the dependency-free modules
-        run: node --test test/envExample.test.js test/payerReferrals.test.js test/replicaStore.test.js test/canary.test.js
+        run: node --test test/envExample.test.js test/payerReferrals.test.js test/replicaStore.test.js test/canary.test.js test/checkDocLinks.test.js
 
   test:
     name: Check and test

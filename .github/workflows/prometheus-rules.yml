@@ -1,0 +1,27 @@
+name: Prometheus Rules
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'ops/observability/**'
+      - 'src/metrics.js'
+      - '.github/workflows/prometheus-rules.yml'
+  pull_request:
+    paths:
+      - 'ops/observability/**'
+      - 'src/metrics.js'
+      - '.github/workflows/prometheus-rules.yml'
+
+jobs:
+  promtool:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: promtool check + test
+        run: |
+          docker run --rm -v "$PWD/ops/observability/prometheus:/rules" --entrypoint promtool \
+            prom/prometheus:v3.5.0 check rules /rules/alerts.yml
+          docker run --rm -v "$PWD/ops/observability/prometheus:/rules" -w /rules --entrypoint promtool \
+            prom/prometheus:v3.5.0 test rules alerts.test.yml

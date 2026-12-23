@@ -158,3 +158,27 @@ export async function notifyWorker(workerId, payload) {
     return false;
   }
 }
+
+/** Sends push notifications to eligible workers for `category`, skipping
+ * any worker ids already reached over SSE (`excludeIds`). Fan-out is
+ * bounded to `limit` workers and sent with a small concurrency cap so a
+ * large subscriber base can't stall dispatch. Returns the number of
+ * notifications that were successfully sent. */
+export async function notifyEligibleWorkers(category, payload, { excludeIds = [], limit = 50, concurrency = 5 } = {}) {
+  const excluded = excludeIds instanceof Set ? excludeIds : new Set(excludeIds);
+  const eligible = getPushEligibleWorkerIds(category)
+    .filter((id) => !excluded.has(id))
+    .slice(0, limit);
+  if (eligible.length === 0) return 0;
+
+  let sent = 0;
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(concurrency, eligible.length) }, async () => {
+    while (cursor < eligible.length) {
+      const workerId = eligible[cursor++];
+      if (await notifyWorker(workerId, payload)) sent++;
+    }
+  });
+  await Promise.all(workers);
+  return sent;
+}
