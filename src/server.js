@@ -33,9 +33,8 @@ import { askMetered, getMeteredBalance, depositInstructions } from './metered.js
 import { getLeaderboard } from './leaderboard.js';
 import { getWorkerDashboard } from './workerAnalytics.js';
 import { getGamificationProfile, getXpLeaderboard, badgeCatalog } from './gamification.js';
-import { stroopsToUsdc, resolveTier, MAX_SURGE_MULTIPLIER } from './pricing.js';
-import { checkRateLimit, claudeBudgetSpent, claudeBudgetRemaining } from './rateLimit.js';
-import { cachedChainRead } from './chainReadCache.js';
+import { stroopsToUsdc, resolveTier, MAX_SURGE_MULTIPLIER, parseStroops } from './pricing.js';
+import { checkRateLimit, claudeBudgetSpent, claudeBudgetRemaining, rateLimitKey } from './rateLimit.js';
 import { issueSandboxChallenge, startSandboxFulfillment } from './sandbox.js';
 import { requireAdmin } from './adminAuth.js';
 import {
@@ -199,10 +198,7 @@ app.use(securityHeadersMiddleware());
 // CORS combined with unlimited requests is what makes any-origin request
 // flooding possible in the first place, so this is paired with the rate
 // limiting below, not a substitute for it.
-const exposedHeaders = ['Retry-After', 'X-Request-Id', 'X-Arbiter-Instance-Role'];
-app.use(cors(config.allowedOrigins.includes('*')
-  ? { origin: '*', exposedHeaders }
-  : { origin: config.allowedOrigins, exposedHeaders }));
+app.use(cors(config.allowedOrigins.includes('*') ? { origin: '*' } : { origin: config.allowedOrigins }));
 
 // Canary instances (INSTANCE_ROLE=canary) serve only read-only paths; every
 // other request gets a 503 the traffic splitter routes to the primary. A
@@ -1105,22 +1101,20 @@ app.post('/sponsor/withdraw-balance', rateLimited('sponsor', byIp), async (req, 
 // Worker on-chain balances — accrued earnings and staked bond.
 // ---------------------------------------------------------------------
 
-app.get('/workers/:address/owed', rateLimited('chainRead', byIp), async (req, res) => {
+app.get('/workers/:address/owed', async (req, res) => {
   try {
-    const owedStroops = await cachedChainRead('owed', req.params.address, async () =>
-      (await getOwedOnChain(req.params.address)).toString());
-    res.json({ owedStroops, owed: stroopsToUsdc(BigInt(owedStroops)) });
+    const owedStroops = await getOwedOnChain(req.params.address);
+    res.json({ owedStroops: owedStroops.toString(), owed: stroopsToUsdc(owedStroops) });
   } catch (err) {
     req.log.error({ err }, 'worker owed lookup failed');
     res.status(500).json({ error: err.message });
   }
 });
 
-app.get('/workers/:address/stake', rateLimited('chainRead', byIp), async (req, res) => {
+app.get('/workers/:address/stake', async (req, res) => {
   try {
-    const stakeStroops = await cachedChainRead('stake', req.params.address, async () =>
-      (await getStakeOnChain(req.params.address)).toString());
-    res.json({ stakeStroops, stake: stroopsToUsdc(BigInt(stakeStroops)) });
+    const stakeStroops = await getStakeOnChain(req.params.address);
+    res.json({ stakeStroops: stakeStroops.toString(), stake: stroopsToUsdc(stakeStroops) });
   } catch (err) {
     req.log.error({ err }, 'worker stake lookup failed');
     res.status(500).json({ error: err.message });
@@ -1517,36 +1511,76 @@ app.post('/app/answer', rateLimited('answer', byIp), async (req, res) => {
 // access control.
 // ---------------------------------------------------------------------
 
+/** Thrown by parsePage() for an invalid ?limit / ?offset; routes map it to 400. */
+class PageQueryError extends Error {}
+
+/** Parses ?limit (default 50, 1..200) and ?offset (default 0, >= 0) for the
+ * paginated admin listings. Integers only — a negative or non-numeric value
+ * would otherwise reach slice() and return almost the whole list (or read
+ * from the end), so it is rejected outright instead of silently coerced. */
+function parsePage(query = {}) {
+  const parseInteger = (raw, name, fallback) => {
+    if (raw === undefined || raw === null || raw === '') return fallback;
+    if (typeof raw !== 'string' && typeof raw !== 'number') {
+      throw new PageQueryError(`${name} must be an integer`);
+    }
+    const text = String(raw).trim();
+    if (!/^-?\d+$/.test(text)) throw new PageQueryError(`${name} must be an integer`);
+    const value = Number(text);
+    if (!Number.isSafeInteger(value)) throw new PageQueryError(`${name} must be an integer`);
+    return value;
+  };
+
+  const limit = parseInteger(query.limit, 'limit', 50);
+  if (limit < 1 || limit > 200) throw new PageQueryError('limit must be between 1 and 200');
+  const offset = parseInteger(query.offset, 'offset', 0);
+  if (offset < 0) throw new PageQueryError('offset must be >= 0');
+  return { limit, offset };
+}
+
+/** Wraps a paginated admin handler: invalid ?limit/?offset becomes a 400. */
+function withAdminPage(handler) {
+  return async (req, res) => {
+    let page;
+    try {
+      page = parsePage(req.query);
+    } catch (err) {
+      if (err instanceof PageQueryError) return res.status(400).json({ error: err.message });
+      throw err;
+    }
+    return handler(req, res, page);
+  };
+}
+
 // Optional filters (#91): ?payer=&status=&outcome=&from=&to= (from
 // inclusive, to exclusive; epoch ms or ISO-8601). See listTransactions().
 app.get('/admin/transactions', requireAdmin, async (req, res) => {
-  const limit = Math.min(Number(req.query.limit) || 50, 200);
-  const offset = Number(req.query.offset) || 0;
+  let page;
   let filters;
   try {
+    page = parsePage(req.query);
     filters = parseTransactionFilters(req.query);
   } catch (err) {
-    if (err instanceof AdminQueryError) return res.status(400).json({ error: err.message });
+    if (err instanceof AdminQueryError || err instanceof PageQueryError) {
+      return res.status(400).json({ error: err.message });
+    }
     throw err;
   }
+  const { limit, offset } = page;
   res.json(await listTransactions({ limit, offset, ...filters }));
 });
 
-function adminPage(query) {
-  return { limit: Math.min(Number(query.limit) || 50, 200), offset: Number(query.offset) || 0 };
-}
-
-app.get('/admin/workers', requireAdmin, async (req, res) => {
-  res.json({ workers: await listWorkers(adminPage(req.query)) });
-});
+app.get('/admin/workers', requireAdmin, withAdminPage(async (req, res, page) => {
+  res.json({ workers: await listWorkers(page) });
+}));
 
 // Informational per-worker risk score for the manual review queue (#122).
 // Never feeds dispatch eligibility — see workerRisk.js.
 mountWorkerRiskRoutes(app, requireAdmin, { getWorkerRisk });
 
-app.get('/admin/payers', requireAdmin, async (req, res) => {
-  res.json({ payers: await listPayers(adminPage(req.query)) });
-});
+app.get('/admin/payers', requireAdmin, withAdminPage(async (req, res, page) => {
+  res.json({ payers: await listPayers(page) });
+}));
 
 app.get('/admin/treasury', requireAdmin, async (req, res) => {
   res.json(await getTreasury());
@@ -1591,7 +1625,15 @@ app.get('/admin/read-replica', requireAdmin, async (req, res) => {
 // Collusion heuristics (collusion.js). Flags are leads for review, not
 // verdicts — see that module's header for what each signal means.
 app.get('/admin/collusion', requireAdmin, async (req, res) => {
-  const limit = Math.min(Number(req.query.limit) || 100, 500);
+  const rawLimit = req.query.limit;
+  let limit = 100;
+  if (rawLimit !== undefined && rawLimit !== null && rawLimit !== '') {
+    const text = String(rawLimit).trim();
+    if (!/^-?\d+$/.test(text) || !Number.isSafeInteger(Number(text)) || Number(text) < 1) {
+      return res.status(400).json({ error: 'limit must be a positive integer' });
+    }
+    limit = Math.min(Number(text), 500);
+  }
   res.json({ pairs: await listFlaggedPairs({ limit }) });
 });
 

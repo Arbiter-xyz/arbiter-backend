@@ -994,6 +994,39 @@ describe('chainRead rate limit on on-chain reads (#742)', () => {
   });
 });
 
+describe('admin pagination validation (#649)', () => {
+  let server;
+  let base;
+  const adminToken = 'test-admin-token';
+
+  before(async () => {
+    server = startServer({ ADMIN_TOKEN: adminToken });
+    await server.ready;
+    base = `http://localhost:${server.port}`;
+  });
+
+  after(() => server.child.kill());
+
+  const get = (pathAndQuery) =>
+    fetch(`${base}${pathAndQuery}`, { headers: { Authorization: `Bearer ${adminToken}` } });
+
+  for (const route of ['/admin/transactions', '/admin/workers']) {
+    test(`${route} returns 400 for limit=-1, limit=abc and offset=-3`, async () => {
+      for (const query of ['limit=-1', 'limit=abc', 'offset=-3']) {
+        const res = await get(`${route}?${query}`);
+        assert.equal(res.status, 400, `${route}?${query} should be rejected`);
+      }
+    });
+
+    test(`${route} returns 200 for valid limit/offset values`, async () => {
+      const res = await get(`${route}?limit=10&offset=0`);
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.ok(body !== null && typeof body === 'object');
+    });
+  }
+});
+
 describe('push route behaviour matches docs/api/push.md (#734)', () => {
   let server;
   let base;
