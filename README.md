@@ -174,13 +174,32 @@ user tells us what their own browser observed during a deposit/withdraw,
 purely so the admin console has something to show (see `admin.js`'s
 `listAnchorPayouts`/`listAnchorKyc` for that caveat).
 
-Request body fields:
+Request body fields (validated by `validateAnchorReport()` in
+`anchorRecords.js`; anything else is rejected with a 400 naming the field,
+and nothing is written):
 
-- `kind` — what is being reported (e.g. a payout or a KYC status update).
-- `status` — the status the user's browser observed.
-- `anchorTransactionId` — the anchor-side transaction id, when known.
-- `amount` / `asset` — the amount and asset involved, when known.
-- `note` — free-form detail from the client.
+- `address`, `token` — the reporting address and its session token from
+  `POST /payers/:address/session` or `/workers/:address/session` (401 if
+  they don't match).
+- `kind` — required, one of `deposit`, `withdrawal` or `kyc`.
+- `status` — required. For `deposit`/`withdrawal`, a SEP-24 transaction
+  status (`incomplete`, `pending_user_transfer_start`,
+  `pending_user_transfer_complete`, `pending_external`, `pending_anchor`,
+  `on_hold`, `pending_stellar`, `pending_trust`, `pending_user`,
+  `completed`, `refunded`, `expired`, `no_market`, `too_small`,
+  `too_large`, `error`). For `kyc`, a SEP-12 customer status (`ACCEPTED`,
+  `PROCESSING`, `NEEDS_INFO`, `REJECTED`).
+- `anchorTransactionId` — required for `deposit`/`withdrawal`: the
+  anchor-side transaction id, printable ASCII, at most 128 characters. A
+  later report with the same id replaces the earlier one.
+- `amount` — optional, `deposit`/`withdrawal` only: a non-negative decimal
+  string (e.g. `"10.50"`), at most 32 characters.
+- `assetCode` — optional, `deposit`/`withdrawal` only: 1–12 letters or
+  digits (e.g. `"USDC"`).
+- `tier` — optional, `kyc` only: a string of 1–32 letters, digits, `_`,
+  `.` or `-`, or an integer from 0 to 100.
+
+A store failure returns 500 with a generic message.
 
 **Reports are self-reported and are NOT verified by the backend.** They
 are informational only: the backend does not confirm them against the

@@ -91,9 +91,9 @@ bounded job-id index (the most recent 5,000 jobs) in memory.
 - **Auth:** `requireAdmin`
 - **Mutating:** No
 - **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: Worker[], limit, offset }`
+- **Response:** `{ workers: Worker[] }`
 
-Lists registered workers.
+Lists registered workers. Pagination via `limit`/`offset` query params (see above).
 
 ---
 
@@ -125,9 +125,9 @@ eligibility. Backed by [`src/workerRisk.js`](../../src/workerRisk.js).
 - **Auth:** `requireAdmin`
 - **Mutating:** No
 - **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: Payer[], limit, offset }`
+- **Response:** `{ payers: Payer[] }`
 
-Lists registered payers.
+Lists registered payers. Pagination via `limit`/`offset` query params (see above).
 
 ---
 
@@ -144,10 +144,10 @@ Lists registered payers.
 
 - **Auth:** `requireAdmin`
 - **Mutating:** No
-- **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: FeeRecord[], limit, offset }`
+- **Query:** none (`limit`/`offset` are not supported by this route)
+- **Response:** fee revenue object (shape determined by `getFeeRevenue()`)
 
-Lists collected fee records.
+Returns collected fee revenue data.
 
 ---
 
@@ -155,8 +155,8 @@ Lists collected fee records.
 
 - **Auth:** `requireAdmin`
 - **Mutating:** No
-- **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: Payout[], limit, offset }`
+- **Query:** none (`limit`/`offset` are not supported by this route)
+- **Response:** `{ payouts: Payout[] }`
 
 Lists payout records.
 
@@ -166,8 +166,8 @@ Lists payout records.
 
 - **Auth:** `requireAdmin`
 - **Mutating:** No
-- **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: KycRecord[], limit, offset }`
+- **Query:** none (`limit`/`offset` are not supported by this route)
+- **Response:** `{ customers: KycRecord[] }`
 
 Lists KYC submissions.
 
@@ -177,8 +177,8 @@ Lists KYC submissions.
 
 - **Auth:** `requireAdmin`
 - **Mutating:** No
-- **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: Referral[], limit, offset }`
+- **Query:** none (`limit`/`offset` are not supported by this route)
+- **Response:** `{ referrers: Referral[] }`
 
 Lists referral relationships.
 
@@ -188,8 +188,8 @@ Lists referral relationships.
 
 - **Auth:** `requireAdmin`
 - **Mutating:** No
-- **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: ReferralEarning[], limit, offset }`
+- **Query:** none (`limit`/`offset` are not supported by this route)
+- **Response:** `{ workers: ReferralEarning[] }`
 
 Lists referral earnings.
 
@@ -273,7 +273,7 @@ Schedules a new maintenance window. Backed by
 - **Auth:** `requireAdmin`
 - **Mutating:** **Yes** — clears collusion flags.
 - **Body:** `{ workerId? }` — when omitted, clears all flags.
-- **Response:** `{ cleared: number }`
+- **Response:** the cleared flag record (the full pair-flag object before clearing, as returned by `clearPairFlag()`)
 
 See the [collusion review runbook](../runbooks/collusion-review.md) for the
 review procedure and decision checklist.

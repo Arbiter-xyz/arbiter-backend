@@ -9,6 +9,7 @@ import { isCollusionSuspended } from './collusion.js';
 import { recordWorkerActivity } from './workerAnalytics.js';
 import { syncBadges } from './gamification.js';
 import { trace, context, propagation, SpanKind, SpanStatusCode } from '@opentelemetry/api';
+import { isValidCategory } from './categories.js';
 
 // Live worker registry — inherently process-local because it holds open SSE
 // response objects (see the multi-instance caveat in store.js).
@@ -287,6 +288,20 @@ function normalizeCategory(category) {
 }
 
 /**
+ * Validate a category against the configured taxonomy. If taxonomy is empty,
+ * any non-empty string is allowed (backward compatible). If configured and
+ * the category is not found, downgrade to 'uncategorized' with a warning log.
+ */
+export async function validateCategory(category) {
+  const normalized = normalizeCategory(category);
+  if (!(await isValidCategory(normalized))) {
+    logger.warn({ category, normalized }, 'unknown category downgraded to uncategorized');
+    return 'uncategorized';
+  }
+  return normalized;
+}
+
+/**
  * Anti-sybil guard #1: rate-limit how many SSE connections a single IP can
  * open per window. Doesn't stop a determined attacker with many IPs, but
  * kills the trivial "open 500 tabs" version of quorum-stuffing.
@@ -296,7 +311,7 @@ export async function checkConnectionRateLimit(ip) {
 }
 
 export async function registerWorker(workerId, res, categories = []) {
-  const normalized = categories.map(normalizeCategory);
+  const normalized = await Promise.all(categories.map((c) => validateCategory(c)));
   const connectedAt = Date.now();
   workers.set(workerId, { res, categories: new Set(normalized), connectedAt });
   await writePresence(workerId, normalized);
