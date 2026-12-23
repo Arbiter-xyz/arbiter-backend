@@ -702,6 +702,18 @@ app.get('/payers/:address/questions', rateLimited('teams', byIp), async (req, re
 
 app.post('/payers/:address/questions/:questionId/cancel', rateLimited('oracle', byIp), async (req, res) => {
   const sessionToken = req.body?.token ?? req.body?.sessionToken ?? req.query?.token;
+  
+  // Validate that the :address parameter matches the job's payer (for session-based auth)
+  const job = await getJob(req.params.questionId);
+  if (!job) return res.status(404).json({ error: 'unknown or expired jobId' });
+  
+  if (sessionToken) {
+    const payerAddress = await verifySession(sessionToken);
+    if (payerAddress !== req.params.address) {
+      return res.status(403).json({ error: 'session token address does not match the URL address' });
+    }
+  }
+  
   const result = await cancelJob(req.params.questionId, { sessionToken });
   if (!result.ok) return res.status(result.status || 400).json({ error: result.error });
   return res.json({ jobId: req.params.questionId, ...result.job });
