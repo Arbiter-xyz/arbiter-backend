@@ -6,29 +6,32 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    # Weekly scan every Monday at 07:00 UTC (after Dependabot's 06:00 run).
-    - cron: '0 7 * * 1'
+    - cron: '33 5 * * 1'
+
+permissions:
+  contents: read
+  security-events: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   analyze:
     name: Analyze (javascript-typescript)
     runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: read
-      security-events: write
-
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v3
+        uses: actions/checkout@v5
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v3
         with:
           languages: javascript-typescript
           queries: security-extended
-          # Scan source directories only; skip docs and generated lockfiles.
-          paths-ignore: docs
+          paths-ignore:
+            - docs/**
 
       - name: Autobuild
         uses: github/codeql-action/autobuild@v3
