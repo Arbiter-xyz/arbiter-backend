@@ -36,7 +36,7 @@ export function defineFlag(name, defaultValue = false, description = '') {
  * @param {string} correlationId - Log correlation ID for traceability
  * @returns {Promise<boolean>} - Flag value, default if unavailable
  */
-export async function evaluateFlag(flagName, targetKey, rolloutPercentage = 0, correlationId = '') {
+export async function evaluateFlag(flagName, targetKey, rolloutPercentage, correlationId = '') {
   if (!flagName || !targetKey) return false;
 
   try {
@@ -46,6 +46,7 @@ export async function evaluateFlag(flagName, targetKey, rolloutPercentage = 0, c
       if (!record || !record.enabled) return record?.default ?? false;
 
       // Deterministic hash-based rollout: same key always gets same treatment
+      rolloutPercentage ??= record.rolloutPercentage;
       const hash = hashKey(targetKey + flagName);
       const rollout = (hash % 100) + 1; // 1-100
       const enabled = rollout <= rolloutPercentage;

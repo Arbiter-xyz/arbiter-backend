@@ -1,3 +1,4 @@
+import { evaluateFlag } from './featureFlags.js';
 import { store } from './store.js';
 import { config } from './config.js';
 import { checkRateLimit, rateLimitKey } from './rateLimit.js';
@@ -602,7 +603,15 @@ async function selectTargets(category, { preferEstablished = false, quorumSize =
   return established.length >= quorumSize ? established : pool;
 }
 
-export async function broadcast(questionId, questionText, { category, quorumSize, expiresInMs, preferEstablished, whitelist, traceparent } = {}) {
+async function establishedRouting(questionId, preferred) {
+  const id = questionId.toString();
+  const enabled = await evaluateFlag('preferEstablishedRouting', id, undefined, id);
+  logger.debug({ questionId: id, enabled }, 'preferEstablishedRouting evaluated');
+  return Boolean(preferred || enabled);
+}
+
+export async function broadcast(questionId, questionText, { category, quorumSize, expiresInMs, preferEstablished, whitelist, traceparent, routingResolved = false } = {}) {
+  if (!routingResolved) preferEstablished = await establishedRouting(questionId, preferEstablished);
   // Re-enter the question's trace context (generated at creation time in
   // jobs.js) so the dispatch span is a child of the same trace, and inject
   // the current traceparent into the SSE payload so workers can echo it back
@@ -801,7 +810,7 @@ export function buildSuggestionPayload(questionId, draft) {
  * SSE frame once it resolves, so a slow draft can never delay the question,
  * and it never counts toward quorum.
  */
-export function dispatchAndCollect(questionId, questionText, {
+export async function dispatchAndCollect(questionId, questionText, {
   quorumSize,
   timeoutMs,
   category,
@@ -810,6 +819,7 @@ export function dispatchAndCollect(questionId, questionText, {
   suggestion,
 } = {}) {
   const qid = questionId.toString();
+  preferEstablished = await establishedRouting(qid, preferEstablished);
   return new Promise((resolve) => {
     let done = false;
     let timer = null;
@@ -825,6 +835,7 @@ export function dispatchAndCollect(questionId, questionText, {
     timer = setTimeout(() => finish(getCollector(qid)?.submissions ?? new Map()), timeoutMs);
 
     broadcast(qid, questionText, {
+      routingResolved: true,
       category,
       quorumSize,
       expiresInMs: timeoutMs,
