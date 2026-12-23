@@ -9,6 +9,7 @@ import {
 } from '../src/dispatch.js';
 import { shouldDraftSuggestion } from '../src/oracle.js';
 import { PRICING_TIERS } from '../src/pricing.js';
+import { config } from '../src/config.js';
 
 function fakeRes() {
   const events = [];
@@ -172,4 +173,12 @@ test('shouldDraftSuggestion: opt-in, needs an API key, respects the tier list, n
 
 test('shouldDraftSuggestion defaults to off (DRAFT_SUGGESTIONS_ENABLED unset)', () => {
   assert.equal(shouldDraftSuggestion(PRICING_TIERS.standard), false);
+});
+
+test('shouldDraftSuggestion with the real config tiers: flag on + API key => eligible tiers true (#647)', () => {
+  assert.ok(config.draftSuggestions, 'real config must define draftSuggestions');
+  const settings = { ...config.draftSuggestions, enabled: true, apiKey: 'sk-test' };
+  assert.equal(shouldDraftSuggestion(PRICING_TIERS.standard, settings), true);
+  assert.equal(shouldDraftSuggestion(PRICING_TIERS.priority, settings), true);
+  assert.equal(shouldDraftSuggestion(PRICING_TIERS.instant, settings), false);
 });

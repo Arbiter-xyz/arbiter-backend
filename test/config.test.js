@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  config,
   DEFAULT_WEBHOOK_RETRY_POLICY,
   WEBHOOK_RETRY_POLICY_BOUNDS,
   validateWebhookRetryPolicy,
@@ -113,4 +114,12 @@ test('config module load rejects invalid rate-limit env vars naming the variable
       else process.env[name] = prev;
     }
   }
+});
+
+test('config.draftSuggestions exists with safe defaults (#647)', () => {
+  assert.ok(config.draftSuggestions, 'draftSuggestions block must exist');
+  assert.equal(typeof config.draftSuggestions.enabled, 'boolean');
+  assert.ok(Array.isArray(config.draftSuggestions.tiers));
+  assert.ok(config.draftSuggestions.tiers.includes('standard'));
+  assert.ok(!config.draftSuggestions.tiers.includes('instant'));
 });
