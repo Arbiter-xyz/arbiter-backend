@@ -9,9 +9,9 @@ import {
   feeBumpSubmitPayment,
   feeBumpWithdrawTo,
   buildSponsoredOnboardTx,
+  getHorizon,
 } from '../src/sponsor.js';
 import { config } from '../src/config.js';
-import { getHorizon } from '../src/horizon.js';
 
 function addressArg(addr) {
   return new Address(addr).toScVal();

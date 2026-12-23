@@ -43,7 +43,7 @@ test('screenAnswer rejects answers with too many links', () => {
   const tooMany = 'see https://a.example https://b.example https://c.example';
   const result = screenAnswer(tooMany, opts);
   assert.equal(result.ok, false);
-  assert.equal(result.reason, 'answer contains too many links');
+  assert.equal(result.reason, `answer contains more than ${opts.maxLinks} link(s)`);
 
   const withinLimit = 'see https://a.example https://b.example';
   assert.equal(screenAnswer(withinLimit, opts).ok, true);
@@ -53,7 +53,10 @@ test('screenAnswer rejects long repeated-character runs', () => {
   const opts = baseOpts();
   const result = screenAnswer('sooooooo good', opts);
   assert.equal(result.ok, false);
-  assert.equal(result.reason, 'answer contains excessive repeated characters');
+  assert.equal(
+    result.reason,
+    `answer repeats a character more than ${opts.maxRepeatedChars} times in a row`,
+  );
 
   assert.equal(screenAnswer('sooo good', opts).ok, true);
 });

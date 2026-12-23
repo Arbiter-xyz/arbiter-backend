@@ -1,6 +1,73 @@
 import { store } from './store.js';
 
 /**
+ * Rate limit key for an IP address. For IPv4 (including ::ffff:a.b.c.d),
+ * returns the address unchanged. For IPv6, returns the /<prefix> prefix
+ * (default /64, configurable via RATE_LIMIT_IPV6_PREFIX environment variable)
+ * in canonical form, so multiple addresses in the same prefix share a bucket.
+ *
+ * This prevents a single client on a residential or cloud IPv6 /64 or larger
+ * from rotating source addresses to bypass per-IP rate limits.
+ */
+export function rateLimitKey(ip) {
+  if (!ip || typeof ip !== 'string') return ip;
+
+  // IPv4 or IPv4-mapped IPv6: return unchanged
+  if (!ip.includes(':')) return ip;
+  if (ip.startsWith('::ffff:') && !ip.includes(':', 7)) return ip; // ::ffff:a.b.c.d
+
+  // IPv6: extract prefix
+  const prefixLength = Number(process.env.RATE_LIMIT_IPV6_PREFIX) || 64;
+  if (!Number.isFinite(prefixLength) || prefixLength < 1 || prefixLength > 128) {
+    return ip;
+  }
+
+  try {
+    // Parse IPv6 address and extract the prefix
+    const parts = ip.split(':').filter(Boolean);
+    if (parts.length === 0) return ip;
+
+    // Convert hex parts to binary and extract prefix bits
+    let bits = '';
+    for (const part of parts) {
+      const val = parseInt(part || '0', 16);
+      bits += val.toString(2).padStart(16, '0');
+    }
+
+    // Extract only the prefix bits
+    const prefixBits = bits.substring(0, prefixLength);
+    // Pad to multiple of 4 for hex representation
+    const paddedBits = prefixBits.padEnd(Math.ceil(prefixLength / 4) * 4, '0');
+
+    // Convert back to IPv6 groups
+    const groups = [];
+    for (let i = 0; i < paddedBits.length; i += 16) {
+      const groupBits = paddedBits.substring(i, i + 16);
+      const hex = parseInt(groupBits, 2).toString(16);
+      groups.push(hex.padStart(4, '0'));
+    }
+
+    // Pad to 8 groups for full IPv6
+    while (groups.length < 8) {
+      groups.push('0000');
+    }
+
+    // Format as canonical IPv6
+    const canonical = groups.join(':');
+    // Remove leading zeros from each group and collapse :: if present
+    const condensed = canonical
+      .split(':')
+      .map((g) => g.replace(/^0+/, '') || '0')
+      .join(':')
+      .replace(/(^|:)0(:0)+(?::0)*(:)?$/, '::'); // Collapse longest run of zeros
+
+    return condensed;
+  } catch {
+    return ip;
+  }
+}
+
+/**
  * Generic fixed-window rate limiter backed by the shared store — atomic and
  * globally-shared when Redis is configured, per-process-only when it isn't
  * (same tradeoff as everything else routed through store.js).
@@ -10,8 +77,23 @@ import { store } from './store.js';
  * unbounded state (POST /oracle stashes a new pending question per call).
  */
 export async function checkRateLimit(key, max, windowMs) {
-  const count = await store.incr(`ratelimit:${key}`, windowMs);
-  return count <= max;
+  const storeKey = `ratelimit:${key}`;
+  const count = await store.incr(storeKey, windowMs);
+  if (count <= max) return { allowed: true, retryAfterMs: 0 };
+
+  // The fixed window's remaining TTL tells clients exactly how long to wait
+  // before retrying, so they don't hammer the bucket while it's still tripped.
+  let retryAfterMs = windowMs;
+  try {
+    const pttl = await store.pttl(storeKey);
+    if (Number.isFinite(pttl) && pttl > 0) retryAfterMs = pttl;
+  } catch {
+    // Fall back to the full window when the TTL can't be read.
+  }
+  if (!Number.isFinite(retryAfterMs) || retryAfterMs <= 0) retryAfterMs = windowMs;
+  retryAfterMs = Math.min(retryAfterMs, windowMs);
+
+  return { allowed: false, retryAfterMs };
 }
 
 /**
@@ -134,4 +216,32 @@ export async function claudeBudgetSpent() {
 export async function claudeBudgetRemaining() {
   const remaining = budgetCents() - (await claudeBudgetSpent());
   return remaining > 0 ? remaining : 0;
+}
+
+/**
+ * Run `fn` over `items` with at most `limit` in-flight promises at a time.
+ *
+ * Used to bound fan-out store reads (e.g. the team/payer question history
+ * routes) so a single request can never issue thousands of concurrent GETs.
+ * Results are returned in input order; the first rejection aborts the batch.
+ */
+export async function mapWithConcurrency(items, limit, fn) {
+  const list = Array.from(items ?? []);
+  const max = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 1;
+  const results = new Array(list.length);
+  let next = 0;
+
+  async function worker() {
+    while (true) {
+      const index = next++;
+      if (index >= list.length) return;
+      results[index] = await fn(list[index], index);
+    }
+  }
+
+  const workers = [];
+  const count = Math.min(max, list.length);
+  for (let i = 0; i < count; i++) workers.push(worker());
+  await Promise.all(workers);
+  return results;
 }

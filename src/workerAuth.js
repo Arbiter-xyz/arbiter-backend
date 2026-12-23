@@ -70,11 +70,14 @@ export async function verifyChallengeAndIssueSession(workerAddress, signedXdr) {
 
     const op = tx.operations[0];
     if (op.type !== 'manageData' || op.name !== MANAGE_DATA_NAME) return null;
-    if (op.value?.toString() !== expectedNonce) return null;
+    // stellar-sdk 17 (#228) decodes manageData values as Uint8Array, whose
+    // toString() is "97,98,..." rather than the text, so decode explicitly.
+    if (!op.value || Buffer.from(op.value).toString('utf8') !== expectedNonce) return null;
 
     if (tx.signatures.length !== 1) return null;
     const kp = Keypair.fromPublicKey(workerAddress);
-    const valid = kp.verify(tx.hash(), tx.signatures[0].signature());
+    // stellar-sdk 17: DecoratedSignature fields are properties, not methods.
+    const valid = kp.verify(tx.hash(), tx.signatures[0].signature);
     if (!valid) return null;
 
     await store.delete(CHALLENGE_PREFIX + workerAddress); // one-time use — no replay
@@ -114,26 +117,11 @@ function issueSessionToken(address) {
  * contract; the exact-boundary and just-past-boundary cases are covered
  * by tests in test/workerAuth.test.js.
  *
- * Reads the resolved `config.session.secrets` array (produced by
- * config.js calling sessionSecrets()) when present, falling back to the
- * individual fields so the grace window works regardless of which shape
- * the config exposes.
+ * Delegates to `config.session.secrets`, which is the single
+ * implementation of the grace-window arithmetic (computed per call).
  */
-export function acceptedSessionSecrets(now = Date.now()) {
-  if (now === undefined && Array.isArray(config.session.secrets)) {
-    return config.session.secrets;
-  }
-  const secrets = [config.session.secret];
-  const previous = config.session.previousSecret;
-  const graceMs = config.session.rotationGraceMs;
-  const rotatedAt = config.session.rotatedAt;
-
-  if (previous && previous !== config.session.secret && graceMs > 0) {
-    const deadline = (typeof rotatedAt === 'number' ? rotatedAt : 0) + graceMs;
-    if (now <= deadline) secrets.push(previous);
-  }
-
-  return secrets;
+export function acceptedSessionSecrets() {
+  return config.session.secrets;
 }
 
 /** Constant-time MAC comparison so this can't leak timing information

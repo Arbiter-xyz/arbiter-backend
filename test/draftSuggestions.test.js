@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
   registerWorker,
   unregisterWorker,
@@ -9,6 +11,7 @@ import {
 } from '../src/dispatch.js';
 import { shouldDraftSuggestion } from '../src/oracle.js';
 import { PRICING_TIERS } from '../src/pricing.js';
+import config from '../src/config.js';
 
 function fakeRes() {
   const events = [];
@@ -172,4 +175,46 @@ test('shouldDraftSuggestion: opt-in, needs an API key, respects the tier list, n
 
 test('shouldDraftSuggestion defaults to off (DRAFT_SUGGESTIONS_ENABLED unset)', () => {
   assert.equal(shouldDraftSuggestion(PRICING_TIERS.standard), false);
+});
+
+test('config.draftSuggestions exists and the real config keeps suggestions off by default', () => {
+  assert.ok(config.draftSuggestions, 'config.draftSuggestions must be defined');
+  assert.equal(typeof config.draftSuggestions.enabled, 'boolean');
+  assert.ok(Array.isArray(config.draftSuggestions.tiers));
+  assert.equal(shouldDraftSuggestion(PRICING_TIERS.standard), false);
+});
+
+test('with DRAFT_SUGGESTIONS_ENABLED=true and an API key, the real config enables eligible tiers only', () => {
+  const configPath = fileURLToPath(new URL('../src/config.js', import.meta.url));
+  const oraclePath = fileURLToPath(new URL('../src/oracle.js', import.meta.url));
+  const pricingPath = fileURLToPath(new URL('../src/pricing.js', import.meta.url));
+  const script = `
+    const { default: config } = await import(${JSON.stringify(configPath)});
+    const { shouldDraftSuggestion } = await import(${JSON.stringify(oraclePath)});
+    const { PRICING_TIERS } = await import(${JSON.stringify(pricingPath)});
+    const out = {
+      hasBlock: Boolean(config.draftSuggestions),
+      enabled: config.draftSuggestions?.enabled,
+      standard: shouldDraftSuggestion(PRICING_TIERS.standard),
+      express: shouldDraftSuggestion(PRICING_TIERS.express),
+      priority: shouldDraftSuggestion(PRICING_TIERS.priority),
+      instant: shouldDraftSuggestion(PRICING_TIERS.instant),
+    };
+    process.stdout.write(JSON.stringify(out));
+  `;
+  const stdout = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    env: {
+      ...process.env,
+      DRAFT_SUGGESTIONS_ENABLED: 'true',
+      ANTHROPIC_API_KEY: 'test-api-key',
+    },
+    encoding: 'utf8',
+  });
+  const result = JSON.parse(stdout);
+  assert.equal(result.hasBlock, true);
+  assert.equal(result.enabled, true);
+  assert.equal(result.standard, true);
+  assert.equal(result.express, true);
+  assert.equal(result.priority, true);
+  assert.equal(result.instant, false);
 });
