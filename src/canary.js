@@ -108,6 +108,11 @@ export function createSignerLock({
  * through. Everything else is a 503 with Retry-After, which a traffic
  * splitter can route to the primary and which a client retry will
  * (probabilistically) land on the primary anyway. A no-op on a primary.
+ *
+ * #740: `/metrics` is always allowed regardless of CANARY_READ_PATHS because
+ * the canary runbook's sign-off step requires Prometheus to be able to scrape
+ * it. Paths in `readPaths` may use `:param` or trailing-`*` patterns so that
+ * parameterised read routes (e.g. `/oracle/:jobId`) can be allowed.
  */
 function normalizeCanaryPath(path) {
   if (!path || path === '/') return '/';
@@ -133,8 +138,14 @@ export function createReadOnlyGate({ role, readPaths = [] }) {
     if (read && (path === '/metrics' || allowed.some((p) => canaryPathMatches(p, path)))) return next();
     res.set('Retry-After', '1');
     res.set('X-Arbiter-Instance-Role', 'canary');
-    return res.status(503).json({ error: 'this instance is a read-only canary; retry against the primary' });
+    return res
+      .status(503)
+      .json({ error: 'this instance is a read-only canary; retry against the primary' });
   };
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**

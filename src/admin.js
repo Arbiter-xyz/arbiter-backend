@@ -13,6 +13,8 @@ import { store } from './store.js';
 import { createAccount, unsuspendAccount } from './billing.js';
 import { lookupReferralCode } from './referrals.js';
 import { createPayerReferralLedger } from './payerReferrals.js';
+import { getCategories, createCategory, deleteCategory } from './categories.js';
+import { listFlags, getFlag, setFlag, deleteFlag } from './featureFlags.js';
 
 const PLATFORM_FEE_BPS = 2000n; // mirrors contracts/oracle-escrow/src/lib.rs's PLATFORM_FEE_BPS
 const BPS_DENOM = 10_000n;
@@ -485,4 +487,44 @@ export async function listReferralEarnings() {
  * than fabricating replica health for a connection that doesn't exist. */
 export async function getReadReplicaStatus() {
   return { mode: 'primary', replicaConfigured: false };
+}
+
+/** List all configured categories. */
+export async function listCategories() {
+  return { categories: await getCategories() };
+}
+
+/** Create a new category. */
+export async function createCategoryAdmin(category) {
+  await createCategory(category);
+  return { categories: await getCategories() };
+}
+
+/** Delete a category. */
+export async function deleteCategoryAdmin(category) {
+  await deleteCategory(category);
+  return { categories: await getCategories() };
+}
+
+/** List all configured feature flags. */
+export async function listAllFlags() {
+  return { flags: await listFlags() };
+}
+
+/** Get a specific feature flag. */
+export async function getFeatureFlag(name) {
+  const flag = await getFlag(name);
+  if (!flag) throw new Error(`feature flag "${name}" not found`);
+  return flag;
+}
+
+/** Create or update a feature flag. */
+export async function setFeatureFlag(name, config = {}) {
+  return await setFlag(name, config);
+}
+
+/** Delete a feature flag. */
+export async function deleteFeatureFlag(name) {
+  await deleteFlag(name);
+  return { ok: true };
 }

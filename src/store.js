@@ -1,7 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { config } from './config.js';
 import { logger } from './logger.js';
-import { createReplicaReadStore } from './replicaStore.js';
 
 /**
  * Storage abstraction so pendingQuestions/jobs/reputation/rate-limits
@@ -15,9 +14,11 @@ import { createReplicaReadStore } from './replicaStore.js';
  * NOT covered by this abstraction: the live worker SSE registry and the
  * per-question quorum collector in dispatch.js. Those hold open socket
  * objects and in-process timers, which are inherently tied to whichever
- * process accepted the connection. See pubsub.js for how dispatch.js fans
- * those out across instances using getClient()/setNX()/hsetnx()/hgetall()
- * below as the coordination primitives.
+ * process accepted the connection. pubsub.js (getPubSub(), built on
+ * getClient() below) is the cross-instance transport for them. Note (#312):
+ * dispatch.js does not use it yet. It calls store.subscribe/store.publish,
+ * which no store implements, so cross-instance answer routing is currently
+ * a no-op.
  */
 
 class MemoryStore {
@@ -77,8 +78,8 @@ class MemoryStore {
   }
 
   // No Redis client to duplicate a pub/sub connection from — see pubsub.js's
-  // createPubSub(), which falls back to an in-process broker when this
-  // returns null, same "no Redis, no distributed anything" trade-off as
+  // getPubSub(), which uses an in-process broker when REDIS_URL is unset,
+  // same "no Redis, no distributed anything" trade-off as
   // every other feature in this file.
   getClient() {
     return null;

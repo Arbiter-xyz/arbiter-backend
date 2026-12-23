@@ -23,9 +23,6 @@ updates:
       prefix: "deps"
       include: scope
     groups:
-      # One PR per week for all non-breaking bumps keeps PR volume sane;
-      # major versions still get their own PR each so they're reviewed on
-      # their own merits.
       minor-and-patch:
         update-types:
           - minor
