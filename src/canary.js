@@ -114,35 +114,28 @@ export function createSignerLock({
  * it. Paths in `readPaths` may use `:param` or trailing-`*` patterns so that
  * parameterised read routes (e.g. `/oracle/:jobId`) can be allowed.
  */
-export function createReadOnlyGate({ role, readPaths = [] }) {
-  // Convert each path pattern to a regex once at setup time.
-  const matchers = [
-    // /metrics is always allowed on a canary regardless of config.
-    /^\/metrics$/,
-    ...readPaths.map((pattern) => {
-      // Normalise trailing slash: /health/ matches /health and vice-versa.
-      const normalised = pattern.replace(/\/+$/, '');
-      // Trailing * is a prefix wildcard: /oracle/* -> /oracle/anything.
-      if (normalised.endsWith('*')) {
-        const prefix = normalised.slice(0, -1);
-        return new RegExp(`^${escapeRegExp(prefix)}`);
-      }
-      // :param segments match any single path segment.
-      const regexStr = normalised
-        .split('/')
-        .map((seg) => (seg.startsWith(':') ? '[^/]+' : escapeRegExp(seg)))
-        .join('/');
-      return new RegExp(`^${regexStr}\\/?$`);
-    }),
-  ];
+function normalizeCanaryPath(path) {
+  if (!path || path === '/') return '/';
+  return path.replace(/\/+$/, '');
+}
 
+/** `:param` matches one segment; a trailing `/*` matches everything below it. */
+function canaryPathMatches(pattern, path) {
+  const p = normalizeCanaryPath(pattern);
+  if (p.endsWith('/*')) return path.startsWith(p.slice(0, -1));
+  const parts = p.split('/').filter(Boolean);
+  const segments = path.split('/').filter(Boolean);
+  return parts.length === segments.length && parts.every((part, i) => part.startsWith(':') || part === segments[i]);
+}
+
+export function createReadOnlyGate({ role, readPaths = [] }) {
+  const allowed = readPaths.map(normalizeCanaryPath);
   return function readOnlyGate(req, res, next) {
     if (role !== 'canary') return next();
-    if (
-      (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') &&
-      matchers.some((re) => re.test(req.path))
-    )
-      return next();
+    const path = normalizeCanaryPath(req.path);
+    const read = req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS';
+    // /metrics has its own token gate and the canary runbook scrapes it.
+    if (read && (path === '/metrics' || allowed.some((p) => canaryPathMatches(p, path)))) return next();
     res.set('Retry-After', '1');
     res.set('X-Arbiter-Instance-Role', 'canary');
     return res

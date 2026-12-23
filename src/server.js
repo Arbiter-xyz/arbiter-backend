@@ -64,6 +64,7 @@ import { getAnchorConfig, isAnchorConfigured } from './anchorClient.js';
 import { recordAnchorTransaction, recordAnchorKyc } from './anchorRecords.js';
 import { resolveApiKey, extractApiKey } from './apiKeyAuth.js';
 import { parseConsensusRule } from './consensus.js';
+import { submitApiKeyQuestion } from './apiKeyAsk.js';
 import { getPrivatePool, addPoolWorkers, removePoolWorkers, PoolValidationError } from './privatePools.js';
 import {
   isBillingConfigured,
@@ -487,32 +488,20 @@ app.post('/oracle', refuseWhileDraining, rateLimited('oracle', byIp), async (req
       return res.status(402).json({ error: 'insufficient credit balance — top up via POST /billing/checkout' });
     }
 
-    // Split the try so a settleReservation failure after a successful charge
-    // (#730) does not refund a live question. askMetered failure → full refund
-    // + 503. settleReservation failure after success → log + 202 (the durable
-    // pending-reservation record stays for reconcilePendingReservations).
-    let askResult;
-    try {
-      askResult = await askMetered(config.billing.fiatPoolAddress, question, tier, category, {
-        ownerAccountId: apiKeyAccountId, // routes this customer's settlement webhooks
-        consensusRule: consensus.rule,
-        questionId: reservedQuestionId,
-      });
-    } catch (err) {
-      // Charge failed before dispatch — full refund is safe; no question is live.
-      await settleReservation(apiKeyAccountId, maxStroops, 0, reservedQuestionId);
-      req.log.error({ err, apiKeyAccountId }, 'fiat-pool charge failed — platform pooled balance may be low');
-      return res.status(503).json({ error: 'temporarily unable to process — try again shortly' });
-    }
-    try {
-      await settleReservation(apiKeyAccountId, maxStroops, Number(askResult.amountStroops), reservedQuestionId);
-    } catch (err) {
-      // The question is already live. Do not refund — the pending-reservation
-      // record is left for reconcilePendingReservations to settle against the
-      // actual charge. Return 202 so the client does not retry and double-charge.
-      req.log.error({ err, apiKeyAccountId, jobId: askResult.jobId }, 'settleReservation failed after successful charge — sweeper will reconcile');
-    }
-    return res.status(202).json({ ...askResult, statusUrl: `/oracle/${askResult.jobId}` });
+    const outcome = await submitApiKeyQuestion({
+      askMetered,
+      settleReservation,
+      log: req.log,
+      accountId: apiKeyAccountId,
+      maxStroops,
+      questionId: reservedQuestionId,
+      question,
+      tier,
+      category,
+      consensusRule: consensus.rule,
+      fiatPoolAddress: config.billing.fiatPoolAddress,
+    });
+    return res.status(outcome.status).json(outcome.body);
   }
 
   if (payerAddress) {

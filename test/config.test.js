@@ -8,6 +8,7 @@ import {
   contractCompatibility,
   bigIntEnv,
   positiveInt,
+  normalizedChoice,
 } from '../src/config.js';
 
 test('validateWebhookRetryPolicy returns the default policy when unset', () => {
@@ -118,5 +119,41 @@ test('config module load rejects invalid rate-limit env vars naming the variable
       if (prev === undefined) delete process.env[name];
       else process.env[name] = prev;
     }
+  }
+});
+
+
+test('normalizedChoice lowercases valid values and rejects unknown ones naming the variable', () => {
+  assert.equal(normalizedChoice('TEST_CHOICE', 'JSON', 'pretty', ['json', 'pretty']), 'json');
+  assert.equal(normalizedChoice('TEST_CHOICE', undefined, 'pretty', ['json', 'pretty']), 'pretty');
+  assert.throws(
+    () => normalizedChoice('LOG_LEVEL', 'verbose', 'info', ['info', 'warn']),
+    (err) => err instanceof Error && /LOG_LEVEL must be one of info, warn/.test(err.message),
+  );
+});
+
+test('config module load rejects an invalid LOG_LEVEL naming the variable and allowed values', async () => {
+  const prev = process.env.LOG_LEVEL;
+  try {
+    process.env.LOG_LEVEL = 'verbose';
+    await assert.rejects(
+      import(`../src/config.js?badLOG_LEVEL=verbose&t=${Date.now()}`),
+      (err) => err instanceof Error && /LOG_LEVEL must be one of/.test(err.message),
+    );
+  } finally {
+    if (prev === undefined) delete process.env.LOG_LEVEL;
+    else process.env.LOG_LEVEL = prev;
+  }
+});
+
+test('config module load normalizes LOG_FORMAT=JSON to json', async () => {
+  const prev = process.env.LOG_FORMAT;
+  try {
+    process.env.LOG_FORMAT = 'JSON';
+    const { config } = await import(`../src/config.js?fmt=JSON&t=${Date.now()}`);
+    assert.equal(config.logFormat, 'json');
+  } finally {
+    if (prev === undefined) delete process.env.LOG_FORMAT;
+    else process.env.LOG_FORMAT = prev;
   }
 });

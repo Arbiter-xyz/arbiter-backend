@@ -33,6 +33,14 @@ export function positiveInt(name, fallback) {
   return n;
 }
 
+export function normalizedChoice(name, value, fallback, choices) {
+  const normalized = value === undefined || value === '' ? fallback : String(value).trim().toLowerCase();
+  if (!choices.includes(normalized)) {
+    throw new Error(`${name} must be one of ${choices.join(', ')}, got ${JSON.stringify(value)}`);
+  }
+  return normalized;
+}
+
 /**
  * Parse an env var as a BigInt, accepting only non-negative integers
  * (`/^\d+$/`). Unset/empty falls back; anything else throws an Error naming
@@ -483,15 +491,8 @@ export const config = Object.freeze({
   // or any productionSignals()) so a deployment that forgets LOG_FORMAT
   // still emits parseable logs; 'pretty' everywhere else. An explicit
   // LOG_FORMAT always wins.
-  logFormat: (process.env.LOG_FORMAT || (isProductionLike() ? 'json' : 'pretty')).toLowerCase(),
-  logLevel: (() => {
-    const raw = (process.env.LOG_LEVEL || 'info').toLowerCase();
-    const allowed = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'];
-    if (!allowed.includes(raw)) {
-      throw new Error(`LOG_LEVEL must be one of ${allowed.join(', ')} (got: ${process.env.LOG_LEVEL})`);
-    }
-    return raw;
-  })(),
+  logFormat: normalizedChoice('LOG_FORMAT', process.env.LOG_FORMAT, isProductionLike() ? 'json' : 'pretty', ['json', 'pretty']),
+  logLevel: normalizedChoice('LOG_LEVEL', process.env.LOG_LEVEL, 'info', ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']),
 
   // Prometheus scrape endpoint (metrics.js) and the probes behind its gauges
   // (healthProbes.js). METRICS_TOKEN unset = /metrics is open, which is the
