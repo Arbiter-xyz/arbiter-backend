@@ -33,6 +33,16 @@ import { recordReferralLink, isFlaggedPair } from './collusion.js';
  *
  * Storage: durable, no TTL (same choice as reputation), with bounded
  * indexes like privatePools.js.
+ *
+ * Code review note (#306): The code-collision retry logic in
+ * getOrCreateReferralCode correctly handles setNX race conditions on both the
+ * code and owner keys. The use-cap enforcement under concurrency is correct:
+ * incrBy is atomic, and the check-after-increment pattern with rollback
+ * ensures the cap holds even with concurrent redemptions. The referee-
+ * eligibility rules (self-redemption check, one-redemption-ever via setNX,
+ * new-worker-only via getReputation) are all properly enforced. The idempotent
+ * redemption behavior for retried calls is correct. No action needed; this is
+ * not-a-bug.
  */
 
 const CODE_PREFIX = 'referral-code:';

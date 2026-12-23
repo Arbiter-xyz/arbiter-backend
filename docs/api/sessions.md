@@ -7,7 +7,7 @@ The same flow is mounted twice:
 - Payer routes: `/payers/:address/session*`
 - Worker routes: `/workers/:address/session*`
 
-Both mounts are rate limited per IP. The only difference between them is which address namespace the token is valid for; a token issued under `/payers` will not authenticate `/workers` routes and vice versa.
+Both mounts are rate limited per IP. **There is no token namespace separation.** A session token proves control of a Stellar address, not which path it was obtained from. A token issued under `/payers` is accepted on `/workers` routes and vice versa, as well as on any other address-scoped route (teams, webhooks, anchor report). The route naming is a convenience convention, not an access boundary.
 
 The flow has four steps:
 
@@ -83,7 +83,9 @@ Request body:
 On success the response contains the session token and its expiry:
 
 ```json
-{ "token": "…", "expiresAt": "2024-01-01T12:00:00.000Z" }
+{ "token": "…", "expiresAt": 1704110400000 }
+
+`expiresAt` is **epoch milliseconds** (a JavaScript `Date.now()`-compatible number), not an ISO-8601 string.
 ```
 
 Errors:

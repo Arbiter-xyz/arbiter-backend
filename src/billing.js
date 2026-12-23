@@ -864,24 +864,6 @@ async function debitCreditFloored(accountId, stroops) {
  * Sandbox traffic is excluded by the caller (server.js), consistent with
  * how stats.js already excludes it from platform-wide numbers.
  */
-const USAGE_WINDOW_DAYS = 30;
-
-function usageDay(ts = Date.now()) {
-  return new Date(ts).toISOString().slice(0, 10); // YYYY-MM-DD (UTC)
-}
-
-/** Records one API call for an account. Called from the resolveApiKey()-
- * gated request flow in server.js's POST /oracle, alongside the existing
- * incrementStat() calls. Each per-day counter is given a TTL of
- * USAGE_WINDOW_DAYS + 1 days so old days expire instead of accumulating
- * forever (incrBy alone never sets a TTL). */
-export async function recordUsage(accountId, endpoint, tier, ts = Date.now()) {
-  if (!accountId || !endpoint || !tier) return;
-  const key = `usage:${accountId}:${endpoint}:${tier}:${usageDay(ts)}`;
-  await store.incrBy(key, 1);
-  await store.expire(key, (USAGE_WINDOW_DAYS + 1) * 24 * 60 * 60 * 1000);
-}
-
 /**
  * Reads the pooled fiat balance for the /metrics endpoint (issue #162).
  * Returns null when billing isn't configured so the metrics route can skip

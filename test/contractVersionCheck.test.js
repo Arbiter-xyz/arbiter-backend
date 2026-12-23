@@ -97,6 +97,20 @@ describe('checkContractVersion', () => {
     expect(res.ok).toBe(false);
     expect(res.reason).toContain('rpc down');
   });
+
+  it('times out when fetchHash does not resolve within timeoutMs', async () => {
+    const fetchHash = vi.fn().mockImplementation(() => new Promise(() => {
+      // Never resolves
+    }));
+    const res = await checkContractVersion({
+      contractId: CONTRACT_ID,
+      compatibleContractWasmHash: HASH_A,
+      fetchHash,
+      timeoutMs: 10,
+    });
+    expect(res.ok).toBe(false);
+    expect(res.reason).toContain('timed out');
+  });
 });
 
 describe('fetchDeployedWasmHash', () => {
