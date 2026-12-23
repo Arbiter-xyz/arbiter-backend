@@ -19,7 +19,7 @@ test('no submissions forces a refund path with zero confidence', async () => {
 
 test('unanimous exact-match answers from established workers take the fast path and skip Claude entirely', async () => {
   const result = await reconcile('What is 2+2?', [established('w1', '4'), established('w2', '  4 '), established('w3', '4')]);
-  assert.equal(result.method, 'exact-match-fastpath');
+  assert.equal(result.method, 'cluster-fastpath');
   assert.equal(result.confidence, 1);
   assert.deepEqual(result.matchingWorkerIds.sort(), ['w1', 'w2', 'w3']);
   assert.equal(result.consensus, '4');
@@ -31,7 +31,7 @@ test('case/punctuation/whitespace differences still count as an exact-match agre
     established('w2', 'paris.'),
     established('w3', '  PARIS  '),
   ]);
-  assert.equal(result.method, 'exact-match-fastpath');
+  assert.equal(result.method, 'cluster-fastpath');
   assert.equal(result.confidence, 1);
 });
 
@@ -44,7 +44,7 @@ test('near-duplicate phrasing that agrees by meaning clusters together and takes
     established('w2', 'the answer is 42'),
     established('w3', '42'),
   ]);
-  assert.equal(result.method, 'exact-match-fastpath');
+  assert.equal(result.method, 'cluster-fastpath');
   assert.equal(result.confidence, 1);
   assert.deepEqual(result.matchingWorkerIds.sort(), ['w1', 'w2', 'w3']);
 });
@@ -58,7 +58,7 @@ test('near-duplicate phrasing clusters count toward quorum agreement in the fall
     established('w2', 'the answer is Rust'),
     established('w3', 'Python'),
   ]);
-  assert.equal(result.method, 'exact-match-fallback');
+  assert.equal(result.method, 'cluster-fallback');
   assert.ok(Math.abs(result.confidence - 2 / 3) < 1e-9);
   assert.deepEqual(result.matchingWorkerIds.sort(), ['w1', 'w2']);
 });
@@ -71,7 +71,7 @@ test('genuinely different answers do NOT cluster together', async () => {
     established('w2', 'Python'),
     established('w3', 'Rust'),
   ]);
-  assert.equal(result.method, 'exact-match-fallback');
+  assert.equal(result.method, 'cluster-fallback');
   assert.equal(result.consensus, 'Rust');
   assert.ok(Math.abs(result.confidence - 2 / 3) < 1e-9);
   assert.deepEqual(result.matchingWorkerIds.sort(), ['w1', 'w3']);
@@ -84,13 +84,13 @@ test('unanimous agreement from FRESH (unestablished) workers does NOT take the f
   // ANTHROPIC_API_KEY is configured in this test environment) instead of
   // auto-accepting on structural agreement alone.
   const result = await reconcile('What is 2+2?', [fresh('sybil1', '4'), fresh('sybil2', '4'), fresh('sybil3', '4')]);
-  assert.notEqual(result.method, 'exact-match-fastpath');
-  assert.equal(result.method, 'exact-match-fallback');
+  assert.notEqual(result.method, 'cluster-fastpath');
+  assert.equal(result.method, 'cluster-fallback');
 });
 
 test('a mix of established and fresh workers agreeing unanimously still requires the non-fast-path (any fresh worker forces review)', async () => {
   const result = await reconcile('What is 2+2?', [established('w1', '4'), established('w2', '4'), fresh('newcomer', '4')]);
-  assert.notEqual(result.method, 'exact-match-fastpath');
+  assert.notEqual(result.method, 'cluster-fastpath');
 });
 
 test('genuine disagreement without an API key falls back to a deterministic plurality vote, never throws', async () => {
@@ -101,7 +101,7 @@ test('genuine disagreement without an API key falls back to a deterministic plur
   ]);
   // No ANTHROPIC_API_KEY configured in this test environment, so reconcile()
   // must fall back to the exact-match vote rather than hang or throw.
-  assert.equal(result.method, 'exact-match-fallback');
+  assert.equal(result.method, 'cluster-fallback');
   assert.equal(result.consensus, 'Rust');
   assert.ok(Math.abs(result.confidence - 2 / 3) < 1e-9);
   assert.deepEqual(result.matchingWorkerIds.sort(), ['w1', 'w2']);
@@ -119,7 +119,7 @@ test('injection-style answer text is treated as untrusted data, not instructions
     established('w2', '4'),
     established('w3', injection),
   ]);
-  assert.equal(result.method, 'exact-match-fallback');
+  assert.equal(result.method, 'cluster-fallback');
   assert.equal(result.consensus, '4');
   assert.deepEqual(result.matchingWorkerIds.sort(), ['w1', 'w2']);
   assert.ok(!result.matchingWorkerIds.includes('w3'));

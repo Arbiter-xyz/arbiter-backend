@@ -1,9 +1,13 @@
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHmac } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Keypair, Transaction } from '@stellar/stellar-sdk';
+import { yearOf, monthOf } from '../src/earnings.js';
+import { setAutoWithdrawSettings, indexWorker, MAX_TRACKED_WORKERS } from '../src/autoWithdraw.js';
+import { store } from '../src/store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let nextPort = 4100 + Math.floor(Math.random() * 500); // avoid clashing with a locally-running dev server
@@ -67,6 +71,14 @@ describe('CORS and input validation', () => {
     assert.equal(res.headers.get('access-control-allow-origin'), 'https://allowed.example.com');
   });
 
+  test('CORS exposes retry/correlation headers on the allowlist branch', async () => {
+    const res = await fetch(`${base}/health`, { headers: { Origin: 'https://allowed.example.com' } });
+    const exposed = (res.headers.get('access-control-expose-headers') || '').toLowerCase();
+    for (const h of ['retry-after', 'x-request-id', 'x-arbiter-instance-role']) {
+      assert.ok(exposed.includes(h), `missing ${h} in ${exposed}`);
+    }
+  });
+
   test('GET /health reports onlineWorkers as a number, not a serialized Promise', async () => {
     const res = await fetch(`${base}/health`);
     assert.equal(res.status, 200);
@@ -101,6 +113,17 @@ describe('CORS and input validation', () => {
       body: JSON.stringify({ questionId: 'q1', workerId: 'w1', answer: 'x'.repeat(11) }), // MAX_ANSWER_LENGTH=10
     });
     assert.equal(res.status, 400);
+  });
+
+  test('a blank or whitespace-only answer is rejected with 400', async () => {
+    for (const answer of ['', '   ', '\n\t', '\u200B']) {
+      const res = await fetch(`${base}/app/answer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ questionId: 'q1', workerId: 'w1', answer }),
+      });
+      assert.equal(res.status, 400);
+    }
   });
 });
 
@@ -525,6 +548,114 @@ describe('POST /oracle rate limiting', () => {
     }
     assert.deepEqual(results, [402, 402, 402, 429, 429]);
   });
+
+  test('429 responses carry a Retry-After header within the bucket window', async () => {
+    // The bucket is already tripped by the previous test (same server process).
+    const res = await fetch(`${base}/oracle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: 'retry-after check' }),
+    });
+    assert.equal(res.status, 429);
+    const retryAfter = res.headers.get('retry-after');
+    assert.ok(retryAfter !== null, 'Retry-After header must be present on 429');
+    const seconds = Number(retryAfter);
+    assert.ok(Number.isInteger(seconds), `Retry-After must be an integer number of seconds, got ${retryAfter}`);
+    assert.ok(seconds >= 1, `Retry-After must be at least 1 second, got ${seconds}`);
+    assert.ok(seconds <= 60, `Retry-After must not exceed the 60s bucket window, got ${seconds}`);
+  });
+});
+
+describe('/app/events SSE connection limiter', () => {
+  let server;
+  let base;
+
+  before(async () => {
+    server = startServer({ SSE_MAX_CONNECTIONS: '1', SSE_RATE_LIMIT_WINDOW_MS: '60000' });
+    await server.ready;
+    base = `http://localhost:${server.port}`;
+  });
+
+  after(() => server.child.kill());
+
+  test('429 from the SSE limiter carries a Retry-After header within the bucket window', async () => {
+    // Hold one connection open to occupy the single allowed slot.
+    const controller = new AbortController();
+    const first = fetch(`${base}/app/events?worker=demo-worker-1`, { signal: controller.signal }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 200));
+
+    const res = await fetch(`${base}/app/events?worker=demo-worker-1`);
+    controller.abort();
+    await first;
+
+    assert.equal(res.status, 429);
+    const retryAfter = res.headers.get('retry-after');
+    assert.ok(retryAfter !== null, 'Retry-After header must be present on SSE 429');
+    const seconds = Number(retryAfter);
+    assert.ok(Number.isInteger(seconds), `Retry-After must be an integer number of seconds, got ${retryAfter}`);
+    assert.ok(seconds >= 1, `Retry-After must be at least 1 second, got ${seconds}`);
+    assert.ok(seconds <= 60, `Retry-After must not exceed the 60s bucket window, got ${seconds}`);
+  });
+});
+
+describe('/admin/recovery/sweep dryRun parsing', () => {
+  let server;
+  let base;
+  const adminToken = 'test-admin-token';
+
+  before(async () => {
+    server = startServer({ ADMIN_TOKEN: adminToken });
+    await server.ready;
+    base = `http://localhost:${server.port}`;
+  });
+
+  after(() => server.child.kill());
+
+  const sweep = (query = '', body) =>
+    fetch(`${base}/admin/recovery/sweep${query}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+
+  test('?dryRun=1 runs a dry run', async () => {
+    const res = await sweep('?dryRun=1');
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.dryRun, true);
+  });
+
+  test('?dryRun=True runs a dry run', async () => {
+    const res = await sweep('?dryRun=True');
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.dryRun, true);
+  });
+
+  test('JSON body { "dryRun": true } runs a dry run', async () => {
+    const res = await sweep('', { dryRun: true });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.dryRun, true);
+  });
+
+  test('an unrecognised dryRun value returns 400 without sweeping', async () => {
+    const res = await sweep('?dryRun=maybe');
+    assert.equal(res.status, 400);
+  });
+
+  test('a misspelled query key like dryrun returns 400 without sweeping', async () => {
+    const res = await sweep('?dryrun=true');
+    assert.equal(res.status, 400);
+  });
+
+  test('a live sweep without confirm=live returns 400', async () => {
+    const res = await sweep('?dryRun=false');
+    assert.equal(res.status, 400);
+  });
 });
 
 describe('/sponsor/* rate limiting', () => {
@@ -727,5 +858,186 @@ describe('private worker pool routes and consensusMode validation over real HTTP
     const body = await res.json();
     assert.equal(body.consensusMode, 'numeric-tolerance');
     assert.deepEqual(body.consensusTolerance, { percent: 1 });
+  });
+});
+
+describe('GET /health store reachability timeout (#725)', () => {
+  let server;
+  let base;
+
+  before(async () => {
+    server = startServer({ HEALTH_STORE_PING_TIMEOUT_MS: '1000' });
+    await server.ready;
+    base = `http://localhost:${server.port}`;
+  });
+
+  after(() => server.child.kill());
+
+  test('/health responds within ~1s with storeReachable: false when ping() never resolves', async () => {
+    const originalPing = store.client.ping;
+    store.client.ping = () => new Promise(() => {}); // never resolves
+    try {
+      const started = Date.now();
+      const res = await fetch(`${base}/health`);
+      const elapsed = Date.now() - started;
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.storeReachable, false);
+      assert.ok(elapsed < 2000, `/health took ${elapsed}ms, expected ~1s`);
+    } finally {
+      store.client.ping = originalPing;
+    }
+  });
+});
+
+describe('tax year bucketing by configured timezone (#722)', () => {
+  const ts = new Date('2026-12-31T23:30:00-08:00').getTime();
+
+  test('a credit at 2026-12-31T23:30:00-08:00 lands in 2026 for America/Los_Angeles', () => {
+    assert.equal(yearOf(ts, 'America/Los_Angeles'), 2026);
+    assert.equal(monthOf(ts, 'America/Los_Angeles'), 12);
+  });
+
+  test('the same credit lands in 2027 for UTC', () => {
+    assert.equal(yearOf(ts, 'UTC'), 2027);
+    assert.equal(monthOf(ts, 'UTC'), 1);
+  });
+});
+
+describe('auto-withdraw PUT merge semantics (#723)', () => {
+  const worker = 'GMERGETESTWORKER0000000000000000000000000000000000000000000';
+  const beneficiary = 'GBENEFICIARY000000000000000000000000000000000000000000000';
+
+  test('PUT { thresholdStroops } keeps the stored beneficiary and enabled flag', async () => {
+    await setAutoWithdrawSettings(worker, { enabled: false, thresholdStroops: 100, beneficiaryAddress: beneficiary });
+    const updated = await setAutoWithdrawSettings(worker, { thresholdStroops: 250 });
+    assert.equal(updated.thresholdStroops, 250);
+    assert.equal(updated.beneficiaryAddress, beneficiary);
+    assert.equal(updated.enabled, false);
+  });
+
+  test('PUT { beneficiaryAddress: null } clears the beneficiary', async () => {
+    await setAutoWithdrawSettings(worker, { enabled: true, thresholdStroops: 100, beneficiaryAddress: beneficiary });
+    const updated = await setAutoWithdrawSettings(worker, { beneficiaryAddress: null });
+    assert.equal(updated.beneficiaryAddress, null);
+    assert.equal(updated.thresholdStroops, 100);
+    assert.equal(updated.enabled, true);
+  });
+
+  test('changing only the threshold still drops any pending transaction', async () => {
+    await setAutoWithdrawSettings(worker, { enabled: true, thresholdStroops: 100, beneficiaryAddress: beneficiary });
+    await store.set(`auto-withdraw-pending:${worker}`, JSON.stringify({ hash: 'abc' }));
+    await setAutoWithdrawSettings(worker, { thresholdStroops: 300 });
+    const pending = await store.get(`auto-withdraw-pending:${worker}`);
+    assert.equal(pending, null);
+  });
+});
+
+describe('auto-withdraw sweep index cap (#724)', () => {
+  test('filling the index to the cap leaves the first worker still swept', async () => {
+    const first = 'GFIRSTWORKER0000000000000000000000000000000000000000000000';
+    await indexWorker(first);
+    for (let i = 1; i < MAX_TRACKED_WORKERS; i += 1) {
+      await indexWorker(`GWORKER${String(i).padStart(52, '0')}`);
+    }
+    const known = JSON.parse(await store.get('auto-withdraw-workers') || '[]');
+    assert.ok(known.includes(first), 'first worker must not be evicted from the sweep index');
+    assert.ok(known.length <= MAX_TRACKED_WORKERS);
+  });
+});
+
+
+describe('CORS exposed headers (wildcard branch)', () => {
+  let server;
+  let base;
+
+  before(async () => {
+    server = startServer({});
+    await server.ready;
+    base = `http://localhost:${server.port}`;
+  });
+
+  after(() => server.child.kill());
+
+  test('cross-origin responses expose the retry/correlation headers', async () => {
+    const res = await fetch(`${base}/health`, { headers: { Origin: 'https://any.example.com' } });
+    assert.equal(res.headers.get('access-control-allow-origin'), '*');
+    const exposed = (res.headers.get('access-control-expose-headers') || '').toLowerCase();
+    for (const h of ['retry-after', 'x-request-id', 'x-arbiter-instance-role']) {
+      assert.ok(exposed.includes(h), `missing ${h} in ${exposed}`);
+    }
+  });
+});
+
+describe('chainRead rate limit on on-chain reads (#742)', () => {
+  let server;
+  let base;
+
+  before(async () => {
+    server = startServer({
+      CHAIN_READ_RATE_LIMIT_MAX: '1',
+      CHAIN_READ_RATE_LIMIT_WINDOW_MS: '60000',
+      SOROBAN_RPC_URL: 'http://127.0.0.1:1',
+    });
+    await server.ready;
+    base = `http://localhost:${server.port}`;
+  });
+
+  after(() => server.child.kill());
+
+  test('a second GET /workers/:address/stake is 429 with Retry-After', async () => {
+    const first = await fetch(`${base}/workers/GWORKER000000000000000000000000000000000000000000000/stake`);
+    assert.notEqual(first.status, 429);
+    const second = await fetch(`${base}/workers/GWORKER000000000000000000000000000000000000000000000/stake`);
+    assert.equal(second.status, 429);
+    assert.ok(Number(second.headers.get('retry-after')) >= 1);
+  });
+});
+
+describe('push route behaviour matches docs/api/push.md (#734)', () => {
+  let server;
+  let base;
+  const address = Keypair.random().publicKey();
+  const secret = 'push-doc-test-secret';
+  const token = (() => {
+    const payload = Buffer.from(JSON.stringify({ address, exp: Date.now() + 600_000, sid: 'doc-test' })).toString('base64url');
+    const mac = createHmac('sha256', secret).update(payload).digest('base64url');
+    return `${payload}.${mac}`;
+  })();
+
+  before(async () => {
+    server = startServer({ SESSION_SECRET: secret, VAPID_PUBLIC_KEY: '', VAPID_PRIVATE_KEY: '' });
+    await server.ready;
+    base = `http://localhost:${server.port}`;
+  });
+
+  after(() => server.child.kill());
+
+  test('subscribe succeeds with VAPID unset and a body token; a header-only token is rejected', async () => {
+    const subscription = { endpoint: 'https://push.example.com/doc-test', keys: { p256dh: 'x', auth: 'y' } };
+    const ok = await fetch(`${base}/workers/${address}/push-subscribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token, subscription }),
+    });
+    assert.equal(ok.status, 200);
+    assert.deepEqual(await ok.json(), { ok: true });
+
+    const headerOnly = await fetch(`${base}/workers/${address}/push-unsubscribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({}),
+    });
+    assert.equal(headerOnly.status, 401);
+  });
+
+  test('unsubscribe succeeds with the body token even with VAPID unset', async () => {
+    const res = await fetch(`${base}/workers/${address}/push-unsubscribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
   });
 });

@@ -1,6 +1,7 @@
 import { StrKey } from '@stellar/stellar-sdk';
 import { getKnownJobIds } from './jobs.js';
-import { getKnownWorkerIds, getReputation } from './dispatch.js';
+import { getKnownWorkerIds, getReputation, getWorkerSession } from './dispatch.js';
+import { computeWorkerRiskScore } from './workerRisk.js';
 import { getKnownPayerAddresses, getPayerQuestionIds, summarizePayerQuestions, evaluateLoyaltyTier } from './payerIndex.js';
 import { getKnownAnchorAddresses, getAnchorTransactions, getAnchorKyc } from './anchorRecords.js';
 import { getStakeOnChain, getOwedOnChain } from './stellarClient.js';
@@ -12,6 +13,8 @@ import { store } from './store.js';
 import { createAccount, unsuspendAccount } from './billing.js';
 import { lookupReferralCode } from './referrals.js';
 import { createPayerReferralLedger } from './payerReferrals.js';
+import { getCategories, createCategory, deleteCategory } from './categories.js';
+import { listFlags, getFlag, setFlag, deleteFlag } from './featureFlags.js';
 
 const PLATFORM_FEE_BPS = 2000n; // mirrors contracts/oracle-escrow/src/lib.rs's PLATFORM_FEE_BPS
 const BPS_DENOM = 10_000n;
@@ -33,6 +36,11 @@ const DEFAULT_LIMIT = 50;
 // Bound on concurrent per-item lookups in mapWithConcurrency — keeps a
 // paginated listing from firing e.g. 200 simultaneous anchor API calls.
 const MAX_CONCURRENCY = 5;
+
+// A filtered listing on a KV store has to read every indexed job (see
+// listTransactions); these are plain store reads, not network calls to a
+// third party, so a wider fan-out than MAX_CONCURRENCY is fine.
+const FILTER_SCAN_CONCURRENCY = 25;
 
 /** Maps `items` through `fn`, running at most `limit` calls concurrently.
  * Preserves input order in the returned array. */
@@ -84,17 +92,90 @@ export const REPORT_POSTMORTEM_TOOL = {
   },
 };
 
+export class AdminQueryError extends Error {}
+
+const TRANSACTION_FILTER_MAX_LENGTH = 128;
+
+function parseFilterTime(value, name) {
+  if (value === undefined || value === null || value === '') return null;
+  const ms = /^\d+$/.test(String(value)) ? Number(value) : Date.parse(String(value));
+  if (!Number.isFinite(ms)) throw new AdminQueryError(`${name} must be epoch milliseconds or an ISO-8601 timestamp`);
+  return ms;
+}
+
+/**
+ * Pure: validates /admin/transactions query filters into
+ * `{ payer, status, outcome, from, to }` (each null when absent). `from` is
+ * inclusive and `to` exclusive, both on the job's createdAt.
+ */
+export function parseTransactionFilters(query = {}) {
+  const text = (name) => {
+    const value = query[name];
+    if (value === undefined || value === null || value === '') return null;
+    if (typeof value !== 'string' || value.length > TRANSACTION_FILTER_MAX_LENGTH) {
+      throw new AdminQueryError(`${name} must be a string of at most ${TRANSACTION_FILTER_MAX_LENGTH} characters`);
+    }
+    return value;
+  };
+  const filters = {
+    payer: text('payer'),
+    status: text('status'),
+    outcome: text('outcome'),
+    from: parseFilterTime(query.from, 'from'),
+    to: parseFilterTime(query.to, 'to'),
+  };
+  if (filters.from !== null && filters.to !== null && filters.to <= filters.from) {
+    throw new AdminQueryError('to must be after from');
+  }
+  return filters;
+}
+
+/** Pure: whether a job record matches parseTransactionFilters() output —
+ * the in-memory twin of PostgresStore.queryJobs()'s WHERE clause. */
+export function jobMatchesFilters(job, { payer = null, status = null, outcome = null, from = null, to = null } = {}) {
+  if (!job) return false;
+  if (payer !== null && job.payer !== payer) return false;
+  if (status !== null && job.status !== status) return false;
+  if (outcome !== null && job.outcome !== outcome) return false;
+  if (from !== null && !(job.createdAt >= from)) return false;
+  if (to !== null && !(job.createdAt < to)) return false;
+  return true;
+}
+
+const hasFilters = (f) => ['payer', 'status', 'outcome', 'from', 'to'].some((k) => f[k] !== null && f[k] !== undefined);
+
 /** Most-recent-first page of every job this backend has ever created,
  * regardless of payer/worker — the admin analogue of the payer-scoped
- * /payers/:address/questions and worker-scoped leaderboard views. */
-export async function listTransactions({ limit = DEFAULT_LIMIT, offset = 0 } = {}) {
+ * /payers/:address/questions and worker-scoped leaderboard views.
+ *
+ * Optional filters (payer, status, outcome, from, to — see
+ * parseTransactionFilters). With the Postgres store (#91) they run as one
+ * indexed SQL query over every live job; with the KV stores there is no
+ * index to query, so a filtered listing scans the bounded job-id index
+ * (jobs.js keeps the most recent MAX_TRACKED_JOBS) and filters in memory. */
+export async function listTransactions({ limit = DEFAULT_LIMIT, offset = 0, ...rawFilters } = {}) {
+  const filters = { payer: null, status: null, outcome: null, from: null, to: null, ...rawFilters };
+
+  if (typeof readStore.queryJobs === 'function') {
+    const { total, jobs } = await readStore.queryJobs({ ...filters, limit, offset });
+    return { total, transactions: jobs.filter((t) => t.status) };
+  }
+
   const ids = await getKnownJobIds(readStore);
-  const page = ids.slice(offset, offset + limit);
-  const jobs = await Promise.all(page.map((id) => getJob(id)));
-  return {
-    total: ids.length,
-    transactions: page.map((questionId, i) => ({ questionId, ...jobs[i] })).filter((t) => t.status),
-  };
+  if (!hasFilters(filters)) {
+    const page = ids.slice(offset, offset + limit);
+    const jobs = await Promise.all(page.map((id) => getJob(id)));
+    return {
+      total: ids.length,
+      transactions: page.map((questionId, i) => ({ questionId, ...jobs[i] })).filter((t) => t.status),
+    };
+  }
+
+  const jobs = await mapWithConcurrency(ids, FILTER_SCAN_CONCURRENCY, (id) => getJob(id));
+  const matching = ids
+    .map((questionId, i) => (jobs[i] && jobs[i].status && jobMatchesFilters(jobs[i], filters) ? { questionId, ...jobs[i] } : null))
+    .filter(Boolean);
+  return { total: matching.length, transactions: matching.slice(offset, offset + limit) };
 }
 
 /** Every worker this backend has ever recorded an outcome for, with
@@ -123,6 +204,34 @@ export async function listWorkers({ limit = DEFAULT_LIMIT, offset = 0 } = {}) {
       owed: stroopsToUsdc(owedStroops),
     };
   });
+}
+
+/**
+ * Informational risk score for one worker (#122) — see workerRisk.js for
+ * the signals and why it never gates dispatch. Resolves to null for a
+ * worker with neither a recorded outcome nor a session on record, so the
+ * route can 404 instead of scoring (and RPC-reading the stake of) an id
+ * nobody has ever seen.
+ */
+export async function getWorkerRisk(workerId, { now = Date.now() } = {}) {
+  const [reputation, session] = await Promise.all([getReputation(workerId, readStore), getWorkerSession(workerId, readStore)]);
+  if (reputation.total === 0 && !session) return null;
+
+  const isAddress = StrKey.isValidEd25519PublicKey(workerId);
+  // A failed or impossible stake read is "unknown", not "zero stake" — the
+  // scorer treats unknown as not applicable rather than as risky.
+  const stakeStroops = isAddress ? await getStakeOnChain(workerId).catch(() => null) : null;
+
+  const risk = computeWorkerRiskScore({
+    reputation,
+    stakeStroops,
+    session,
+    minAnswers: config.worker.minAnswersBeforeReputationGate,
+    minMatchRatio: config.worker.minMatchRatio,
+    minStakeStroops: config.worker.minStakeStroops,
+    now,
+  });
+  return { workerId, ...risk, informationalOnly: true, computedAt: now };
 }
 
 /** Every payer address this backend has seen a verified on-chain payment
@@ -378,4 +487,44 @@ export async function listReferralEarnings() {
  * than fabricating replica health for a connection that doesn't exist. */
 export async function getReadReplicaStatus() {
   return { mode: 'primary', replicaConfigured: false };
+}
+
+/** List all configured categories. */
+export async function listCategories() {
+  return { categories: await getCategories() };
+}
+
+/** Create a new category. */
+export async function createCategoryAdmin(category) {
+  await createCategory(category);
+  return { categories: await getCategories() };
+}
+
+/** Delete a category. */
+export async function deleteCategoryAdmin(category) {
+  await deleteCategory(category);
+  return { categories: await getCategories() };
+}
+
+/** List all configured feature flags. */
+export async function listAllFlags() {
+  return { flags: await listFlags() };
+}
+
+/** Get a specific feature flag. */
+export async function getFeatureFlag(name) {
+  const flag = await getFlag(name);
+  if (!flag) throw new Error(`feature flag "${name}" not found`);
+  return flag;
+}
+
+/** Create or update a feature flag. */
+export async function setFeatureFlag(name, config = {}) {
+  return await setFlag(name, config);
+}
+
+/** Delete a feature flag. */
+export async function deleteFeatureFlag(name) {
+  await deleteFlag(name);
+  return { ok: true };
 }

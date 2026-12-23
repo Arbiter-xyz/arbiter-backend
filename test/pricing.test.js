@@ -1,16 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { PRICING_TIERS, surgeMultiplier, priceForTier, resolveTier, DEFAULT_TIER_KEY, TIER_TIMEOUT_MS, tunedTimeoutMs } from '../src/pricing.js';
-
 import {
+  PRICING_TIERS,
   stroopsToUsdc,
   volumeDiscountMultiplier,
   priorityQueueJumpMultiplier,
-  tunedTimeoutMs,
   priceForTierWithVolumeDiscount,
   MIN_TIMEOUT_SAMPLES,
-  TIER_TIMEOUT_MS,
-  DEFAULT_TIER_KEY,
   TUNED_TIMEOUT_MIN_FACTOR,
   TUNED_TIMEOUT_MAX_FACTOR,
 } from '../src/pricing.js';

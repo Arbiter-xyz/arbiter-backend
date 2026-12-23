@@ -7,6 +7,37 @@
  * and is intentionally easy to unit-test in isolation.
  */
 
+/**
+ * Parse and validate an amount in stroops. Accepts a string matching /^[1-9]\d{0,30}$/
+ * (canonical decimal form without leading zeros) or a safe integer number.
+ * Returns a BigInt or throws on invalid input.
+ */
+export function parseStroops(value, field = 'amount') {
+  if (typeof value === 'number') {
+    if (!Number.isInteger(value) || value <= 0 || value > Number.MAX_SAFE_INTEGER) {
+      throw new Error(`${field} must be a positive safe integer`);
+    }
+    return BigInt(value);
+  }
+
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^[1-9]\d{0,30}$/.test(trimmed)) {
+      throw new Error(`${field} must be a canonical decimal string (no leading zeros, 1-31 digits)`);
+    }
+    return BigInt(trimmed);
+  }
+
+  throw new Error(`${field} must be a string or safe integer`);
+}
+
+/**
+ * Pricing helpers.
+ *
+ * `surgeMultiplier()` is a pure function of an aggregate input (current load)
+ * and is intentionally easy to unit-test in isolation.
+ */
+
 // Base prices in stroops (1 USDC = 10_000_000 stroops, 7 decimals — matches
 // the fiat onramp's documented conversion in billing.js). quorumSize is the
 // number of worker answers required to settle; the instant tier has none —
