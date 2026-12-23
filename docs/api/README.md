@@ -1,3 +1,4 @@
-# API Reference
+# Arbiter API
 
-- [Public Worker Reads](./workers.md) — `/workers/:address/*`, `/leaderboard`, `/leaderboard/xp`, `/gamification/badges`
+See [`../glossary.md`](../glossary.md) for definitions of domain terms used
+in API responses (stroops, tiers, quorum, pools, and more).
