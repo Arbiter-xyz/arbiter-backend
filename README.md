@@ -510,6 +510,13 @@ zero-payment, zero-chain response shape without any wallet or chain setup.
 See [docs/local-full-stack.md](docs/local-full-stack.md) for the full
 local stack (Redis, worker console, and the app build).
 
+## Contributing
+
+Local setup, the test matrix (including the Redis suite, boot smoke test,
+MCP server tests and SDK tests), code style, and PR expectations are
+documented in [CONTRIBUTING.md](CONTRIBUTING.md). Report security
+vulnerabilities per [SECURITY.md](SECURITY.md).
+
 <!-- handsoff-issue-108 -->
 - #108: A public status page reporting real uptime/incident history
 
