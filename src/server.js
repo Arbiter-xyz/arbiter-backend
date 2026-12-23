@@ -61,8 +61,8 @@ import {
 import { mountWorkerRiskRoutes } from './workerRisk.js';
 import { listPaymentReversals } from './paymentReversals.js';
 import { getAnchorConfig, isAnchorConfigured } from './anchorClient.js';
-import { createAnchorReportHandler } from './anchorRecords.js';
-import { resolveApiKey, extractApiKey, parseBearer } from './apiKeyAuth.js';
+import { recordAnchorTransaction, recordAnchorKyc } from './anchorRecords.js';
+import { resolveApiKey, extractApiKey } from './apiKeyAuth.js';
 import { parseConsensusRule } from './consensus.js';
 import { getPrivatePool, addPoolWorkers, removePoolWorkers, PoolValidationError } from './privatePools.js';
 import {
@@ -287,6 +287,7 @@ function paginateQuestions(questions, { limit, before }) {
   return { page, nextBefore };
 }
 
+
 /** Once SIGTERM starts a drain, new questions go elsewhere (the client
  * retries against whichever instance is live) while this one finishes the
  * fulfillments it already owns. */
@@ -294,17 +295,6 @@ function refuseWhileDraining(req, res, next) {
   if (!fulfillmentDrain.isDraining()) return next();
   res.set('Retry-After', '1');
   return res.status(503).json({ error: 'this instance is shutting down; retry shortly' });
-}
-
-async function storeReachable() {
-  const client = store.getClient();
-  if (!client) return true; // in-memory store: nothing to reach
-  const timeoutMs = config.health?.storePingTimeoutMs ?? 1_000;
-  try {
-    return (await Promise.race([client.ping(), new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs))])) === 'PONG';
-  } catch {
-    return false;
-  }
 }
 
 app.get('/metrics', metricsHandler({ token: config.metrics.token }));

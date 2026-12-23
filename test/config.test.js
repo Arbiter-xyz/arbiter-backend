@@ -6,7 +6,7 @@ import {
   WEBHOOK_RETRY_POLICY_BOUNDS,
   validateWebhookRetryPolicy,
   contractCompatibility,
-  parseMinStakeStroops,
+  bigIntEnv,
   positiveInt,
 } from '../src/config.js';
 
@@ -40,20 +40,26 @@ test('contractCompatibility exposes a version and a lowercased wasm hash', () =>
   assert.equal(contractCompatibility.wasmHash, contractCompatibility.wasmHash.toLowerCase());
 });
 
-test('parseMinStakeStroops parses a valid non-negative integer', () => {
-  assert.equal(parseMinStakeStroops('12345'), 12345n);
-  assert.equal(parseMinStakeStroops('0'), 0n);
-  assert.equal(parseMinStakeStroops(undefined), 0n);
-  assert.equal(parseMinStakeStroops(''), 0n);
+test('bigIntEnv parses a valid non-negative integer', () => {
+  assert.equal(bigIntEnv('NONEXISTENT_1', 12345n), 12345n);
+  assert.equal(bigIntEnv('NONEXISTENT_2', 0n), 0n);
+  assert.equal(bigIntEnv('NONEXISTENT_3'), 0n);
+  assert.equal(bigIntEnv('NONEXISTENT_4'), 0n);
 });
 
-test('parseMinStakeStroops rejects malformed values naming the variable', () => {
+test('bigIntEnv rejects malformed values naming the variable', () => {
   for (const bad of ['1.5', 'abc', '-1', '1e3', ' 5']) {
-    assert.throws(
-      () => parseMinStakeStroops(bad),
-      (err) => err instanceof Error && /WORKER_MIN_STAKE_STROOPS/.test(err.message),
-      `expected error naming WORKER_MIN_STAKE_STROOPS for ${JSON.stringify(bad)}`,
-    );
+    const varName = `TEST_BIGINT_${Math.random().toString(36)}`;
+    process.env[varName] = bad;
+    try {
+      assert.throws(
+        () => bigIntEnv(varName),
+        (err) => err instanceof Error && new RegExp(varName).test(err.message),
+        `expected error naming ${varName} for ${JSON.stringify(bad)}`,
+      );
+    } finally {
+      delete process.env[varName];
+    }
   }
 });
 
