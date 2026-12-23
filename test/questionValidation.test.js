@@ -16,6 +16,12 @@ test('validateQuestion requires a non-empty string', () => {
   }
 });
 
+test('validateQuestion rejects whitespace-only and zero-width-only questions', () => {
+  for (const bad of ['   ', '\n\t', '\u200B', ' \u200B\t ']) {
+    assert.equal(validateQuestion(bad), 'body.question must not be blank');
+  }
+});
+
 test('validateQuestion rejects a question longer than config.maxQuestionLength', () => {
   assert.equal(
     validateQuestion('x'.repeat(config.maxQuestionLength + 1)),

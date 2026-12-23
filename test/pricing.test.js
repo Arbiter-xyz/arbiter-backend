@@ -5,11 +5,8 @@ import {
   stroopsToUsdc,
   volumeDiscountMultiplier,
   priorityQueueJumpMultiplier,
-  tunedTimeoutMs,
   priceForTierWithVolumeDiscount,
   MIN_TIMEOUT_SAMPLES,
-  TIER_TIMEOUT_MS,
-  DEFAULT_TIER_KEY,
   TUNED_TIMEOUT_MIN_FACTOR,
   TUNED_TIMEOUT_MAX_FACTOR,
 } from '../src/pricing.js';

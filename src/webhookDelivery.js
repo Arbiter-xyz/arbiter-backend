@@ -152,12 +152,13 @@ export function backoffDelayMs(retryNumber, baseDelayMs = config.webhooks.retryB
 
 async function recordDelivery(webhookId, patch) {
   const key = `webhook-delivery:${webhookId}`;
-  const current = (await store.get(key)) || { delivered: 0, failed: 0 };
   const { outcome, ...rest } = patch;
-  const next = { ...current, ...rest };
-  if (outcome) next.lastOutcome = outcome;
-  if (outcome === 'delivered') next.delivered = current.delivered + 1;
-  if (outcome === 'failed') next.failed = current.failed + 1;
+  // #736: counters are separate atomic keys. Concurrent deliveries must not
+  // read-modify-write the same record and lose each other's increment.
+  if (outcome === 'delivered') await store.incr(`${key}:delivered`);
+  if (outcome === 'failed') await store.incr(`${key}:failed`);
+  const current = (await store.get(key)) || {};
+  const next = { ...current, ...rest, ...(outcome ? { lastOutcome: outcome } : {}) };
   await store.set(key, next);
 }
 

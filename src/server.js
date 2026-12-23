@@ -35,6 +35,7 @@ import { getWorkerDashboard } from './workerAnalytics.js';
 import { getGamificationProfile, getXpLeaderboard, badgeCatalog } from './gamification.js';
 import { stroopsToUsdc, resolveTier, MAX_SURGE_MULTIPLIER } from './pricing.js';
 import { checkRateLimit, claudeBudgetSpent, claudeBudgetRemaining } from './rateLimit.js';
+import { cachedChainRead } from './chainReadCache.js';
 import { issueSandboxChallenge, startSandboxFulfillment } from './sandbox.js';
 import { requireAdmin } from './adminAuth.js';
 import {
@@ -50,13 +51,21 @@ import {
   getWorkerRisk,
   parseTransactionFilters,
   AdminQueryError,
+  listCategories,
+  createCategoryAdmin,
+  deleteCategoryAdmin,
+  listAllFlags,
+  getFeatureFlag,
+  setFeatureFlag,
+  deleteFeatureFlag,
 } from './admin.js';
 import { mountWorkerRiskRoutes } from './workerRisk.js';
 import { listPaymentReversals } from './paymentReversals.js';
 import { getAnchorConfig, isAnchorConfigured } from './anchorClient.js';
 import { recordAnchorTransaction, recordAnchorKyc } from './anchorRecords.js';
-import { resolveApiKey, extractApiKey, parseBearer } from './apiKeyAuth.js';
+import { resolveApiKey, extractApiKey } from './apiKeyAuth.js';
 import { parseConsensusRule } from './consensus.js';
+import { submitApiKeyQuestion } from './apiKeyAsk.js';
 import { getPrivatePool, addPoolWorkers, removePoolWorkers, PoolValidationError } from './privatePools.js';
 import {
   isBillingConfigured,
@@ -129,6 +138,7 @@ import {
 import { runRecoverySweep, defaultRecoveryDeps, startRecoverySweeper } from './disasterRecovery.js';
 import { startHealthProbes } from './healthProbes.js';
 import { checkContractVersion } from './contractVersionCheck.js';
+import { installCrashHandlers } from './crashHandlers.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -189,7 +199,10 @@ app.use(securityHeadersMiddleware());
 // CORS combined with unlimited requests is what makes any-origin request
 // flooding possible in the first place, so this is paired with the rate
 // limiting below, not a substitute for it.
-app.use(cors(config.allowedOrigins.includes('*') ? { origin: '*' } : { origin: config.allowedOrigins }));
+const exposedHeaders = ['Retry-After', 'X-Request-Id', 'X-Arbiter-Instance-Role'];
+app.use(cors(config.allowedOrigins.includes('*')
+  ? { origin: '*', exposedHeaders }
+  : { origin: config.allowedOrigins, exposedHeaders }));
 
 // Canary instances (INSTANCE_ROLE=canary) serve only read-only paths; every
 // other request gets a 503 the traffic splitter routes to the primary. A
@@ -241,7 +254,7 @@ function rateLimited(bucket, keyFn) {
     next();
   };
 }
-const byIp = (req) => req.ip;
+const byIp = (req) => rateLimitKey(req.ip);
 
 /** Bounded-concurrency map: runs at most `limit` tasks at once, preserving
  * input order in the result. Used for fan-outs that would otherwise issue
@@ -279,6 +292,7 @@ function paginateQuestions(questions, { limit, before }) {
   return { page, nextBefore };
 }
 
+
 /** Once SIGTERM starts a drain, new questions go elsewhere (the client
  * retries against whichever instance is live) while this one finishes the
  * fulfillments it already owns. */
@@ -288,37 +302,20 @@ function refuseWhileDraining(req, res, next) {
   return res.status(503).json({ error: 'this instance is shutting down; retry shortly' });
 }
 
-async function storeReachable() {
-  const client = store.getClient();
-  if (!client) return true; // in-memory store: nothing to reach
-  try {
-    return (await Promise.race([client.ping(), new Promise((resolve) => setTimeout(() => resolve(null), 1_000))])) === 'PONG';
-  } catch {
-    return false;
-  }
-}
-
 app.get('/metrics', metricsHandler({ token: config.metrics.token }));
 
 app.get('/health', async (req, res) => {
   // deploymentFingerprint() (#465/#163) was written for exactly this route
   // but never actually called from it, so canary.js's comparePreflight()
   // cross-instance check had no real data to compare. storeReachable is a
-  // best-effort ping: a RedisStore failing it just means the fingerprint
-  // reports it honestly, never that /health itself fails.
-  let storeReachable = true;
-  if (store instanceof RedisStore) {
-    try {
-      await store.client.ping();
-    } catch {
-      storeReachable = false;
-    }
-  }
+  // best-effort, time-bounded ping: a RedisStore failing it just means the
+  // fingerprint reports it honestly, never that /health itself fails.
+  const reachable = await storeReachable();
   const fingerprint = deploymentFingerprint({
     config,
     instanceId: INSTANCE_ID,
     storeKind: store instanceof RedisStore ? 'redis' : 'memory',
-    storeReachable,
+    storeReachable: reachable,
   });
   res.json({ ok: true, onlineWorkers: await onlineWorkerCount(), contractId: config.contractId, ...fingerprint });
 });
@@ -495,24 +492,20 @@ app.post('/oracle', refuseWhileDraining, rateLimited('oracle', byIp), async (req
       return res.status(402).json({ error: 'insufficient credit balance — top up via POST /billing/checkout' });
     }
 
-    try {
-      const result = await askMetered(config.billing.fiatPoolAddress, question, tier, category, {
-        ownerAccountId: apiKeyAccountId, // routes this customer's settlement webhooks
-        consensusRule: consensus.rule,
-        questionId: reservedQuestionId,
-      });
-      await settleReservation(apiKeyAccountId, maxStroops, Number(result.amountStroops), reservedQuestionId);
-      return res.status(202).json({ ...result, statusUrl: `/oracle/${result.jobId}` });
-    } catch (err) {
-      // Refund the reservation in full — this failure is the platform's
-      // pooled float running low, never the customer's fault, so it should
-      // never cost them credit. Never surfaced to the customer as "the
-      // platform is low on funds" — that's an operator concern (see the
-      // Treasury admin view), not something to leak externally.
-      await settleReservation(apiKeyAccountId, maxStroops, 0, reservedQuestionId);
-      req.log.error({ err, apiKeyAccountId }, 'fiat-pool charge failed — platform pooled balance may be low');
-      return res.status(503).json({ error: 'temporarily unable to process — try again shortly' });
-    }
+    const outcome = await submitApiKeyQuestion({
+      askMetered,
+      settleReservation,
+      log: req.log,
+      accountId: apiKeyAccountId,
+      maxStroops,
+      questionId: reservedQuestionId,
+      question,
+      tier,
+      category,
+      consensusRule: consensus.rule,
+      fiatPoolAddress: config.billing.fiatPoolAddress,
+    });
+    return res.status(outcome.status).json(outcome.body);
   }
 
   if (payerAddress) {
@@ -708,6 +701,18 @@ app.get('/payers/:address/questions', rateLimited('teams', byIp), async (req, re
 
 app.post('/payers/:address/questions/:questionId/cancel', rateLimited('oracle', byIp), async (req, res) => {
   const sessionToken = req.body?.token ?? req.body?.sessionToken ?? req.query?.token;
+  
+  // Validate that the :address parameter matches the job's payer (for session-based auth)
+  const job = await getJob(req.params.questionId);
+  if (!job) return res.status(404).json({ error: 'unknown or expired jobId' });
+  
+  if (sessionToken) {
+    const payerAddress = await verifySession(sessionToken);
+    if (payerAddress !== req.params.address) {
+      return res.status(403).json({ error: 'session token address does not match the URL address' });
+    }
+  }
+  
   const result = await cancelJob(req.params.questionId, { sessionToken });
   if (!result.ok) return res.status(result.status || 400).json({ error: result.error });
   return res.json({ jobId: req.params.questionId, ...result.job });
@@ -1041,7 +1046,8 @@ app.post('/sponsor/stake', rateLimited('sponsor', byIp), async (req, res) => {
     return res.status(400).json({ error: 'xdr, workerAddress, and amountStroops are required' });
   }
   try {
-    const result = await feeBumpStake(xdr, workerAddress, amountStroops);
+    const parsed = parseStroops(amountStroops, 'amountStroops');
+    const result = await feeBumpStake(xdr, workerAddress, parsed);
     res.json(result);
   } catch (err) {
     req.log.error({ err }, 'sponsor stake failed');
@@ -1055,16 +1061,17 @@ app.post('/sponsor/withdraw', rateLimited('sponsor', byIp), async (req, res) => 
     return res.status(400).json({ error: 'xdr, workerAddress, and amountStroops are required' });
   }
   try {
+    const parsed = parseStroops(amountStroops, 'amountStroops');
     // beneficiaryAddress is opt-in: present -> the worker signed a
     // withdraw_to() call routing the payout elsewhere; absent -> the
     // ordinary withdraw() call paying the worker's own address.
     const result = beneficiaryAddress
-      ? await feeBumpWithdrawTo(xdr, workerAddress, beneficiaryAddress, amountStroops)
-      : await feeBumpWithdraw(xdr, workerAddress, amountStroops);
+      ? await feeBumpWithdrawTo(xdr, workerAddress, beneficiaryAddress, parsed)
+      : await feeBumpWithdraw(xdr, workerAddress, parsed);
     // The relay only lands a transaction the worker signed that matches
     // this exact withdraw call, so a success here is a real withdrawal.
     await recordWorkerWithdrawal(workerAddress, {
-      amountStroops,
+      amountStroops: parsed.toString(),
       txHash: result.hash,
       beneficiaryAddress: beneficiaryAddress || null,
     }).catch((err) => req.log.error({ err }, 'failed to record withdrawal in earnings ledger'));
@@ -1085,7 +1092,8 @@ app.post('/sponsor/withdraw-balance', rateLimited('sponsor', byIp), async (req, 
     return res.status(400).json({ error: 'xdr, payerAddress, and amountStroops are required' });
   }
   try {
-    const result = await feeBumpWithdrawBalance(xdr, payerAddress, amountStroops);
+    const parsed = parseStroops(amountStroops, 'amountStroops');
+    const result = await feeBumpWithdrawBalance(xdr, payerAddress, parsed);
     res.json(result);
   } catch (err) {
     req.log.error({ err }, 'sponsor withdraw-balance failed');
@@ -1097,20 +1105,22 @@ app.post('/sponsor/withdraw-balance', rateLimited('sponsor', byIp), async (req, 
 // Worker on-chain balances — accrued earnings and staked bond.
 // ---------------------------------------------------------------------
 
-app.get('/workers/:address/owed', async (req, res) => {
+app.get('/workers/:address/owed', rateLimited('chainRead', byIp), async (req, res) => {
   try {
-    const owedStroops = await getOwedOnChain(req.params.address);
-    res.json({ owedStroops: owedStroops.toString(), owed: stroopsToUsdc(owedStroops) });
+    const owedStroops = await cachedChainRead('owed', req.params.address, async () =>
+      (await getOwedOnChain(req.params.address)).toString());
+    res.json({ owedStroops, owed: stroopsToUsdc(BigInt(owedStroops)) });
   } catch (err) {
     req.log.error({ err }, 'worker owed lookup failed');
     res.status(500).json({ error: err.message });
   }
 });
 
-app.get('/workers/:address/stake', async (req, res) => {
+app.get('/workers/:address/stake', rateLimited('chainRead', byIp), async (req, res) => {
   try {
-    const stakeStroops = await getStakeOnChain(req.params.address);
-    res.json({ stakeStroops: stakeStroops.toString(), stake: stroopsToUsdc(stakeStroops) });
+    const stakeStroops = await cachedChainRead('stake', req.params.address, async () =>
+      (await getStakeOnChain(req.params.address)).toString());
+    res.json({ stakeStroops, stake: stroopsToUsdc(BigInt(stakeStroops)) });
   } catch (err) {
     req.log.error({ err }, 'worker stake lookup failed');
     res.status(500).json({ error: err.message });
@@ -1191,7 +1201,12 @@ app.get('/workers/:address/auto-withdraw', requireWorkerSession, async (req, res
   }
 });
 
-app.put('/workers/:address/auto-withdraw', rateLimited('workerSettings', byIp), requireWorkerSession, async (req, res) => {
+// PUT has merge semantics: any field omitted from the body (undefined) keeps
+// its stored value. Clearing the beneficiary requires an explicit
+// `beneficiaryAddress: null`; `enabled` defaults to the stored value (or true
+// only when no settings exist yet). Omitted fields are forwarded as
+// `undefined` so setAutoWithdrawSettings can apply that merge.
+app.put('/workers/:address/auto-withdraw', rateLimited('push', byIp), requireWorkerSession, async (req, res) => {
   const { enabled, thresholdStroops, beneficiaryAddress } = req.body || {};
   try {
     const settings = await setAutoWithdrawSettings(req.params.address, { enabled, thresholdStroops, beneficiaryAddress });
@@ -1454,7 +1469,11 @@ app.get('/app/events', async (req, res) => {
   });
   res.flushHeaders();
 
-  registerWorker(workerId, res, categories);
+  try {
+    await registerWorker(workerId, res, categories);
+  } catch (err) {
+    req.log.warn({ err, workerId }, 'failed to register worker presence');
+  }
   // Shared-IP signal for collusion.js (stored only as an HMAC). Not awaited:
   // it's bookkeeping and must never delay the SSE handshake.
   recordWorkerIp(workerId, req.ip);
@@ -1472,6 +1491,9 @@ app.post('/app/answer', rateLimited('answer', byIp), async (req, res) => {
   const { questionId, workerId, answer, token } = req.body || {};
   if (!questionId || !workerId || typeof answer !== 'string') {
     return res.status(400).json({ error: 'questionId, workerId, and answer are required' });
+  }
+  if (answer.replace(/[\s\u200B-\u200D\uFEFF]/g, '') === '') {
+    return res.status(400).json({ error: 'answer must not be blank' });
   }
   if (answer.length > config.maxAnswerLength) {
     return res.status(400).json({ error: `answer must be at most ${config.maxAnswerLength} characters` });
@@ -1554,6 +1576,12 @@ app.get('/admin/referral-earnings', requireAdmin, async (req, res) => {
   res.json({ workers: await listReferralEarnings() });
 });
 
+// Payment reversals recorded by billing (issue #654): chargebacks and other
+// reversals are invisible to operators without this read-only listing.
+app.get('/admin/reversals', requireAdmin, async (req, res) => {
+  res.json({ reversals: await listPaymentReversals() });
+});
+
 // Where admin reads are coming from (replica or primary) and the replica's
 // lag, so the console can flag possibly-stale numbers (#92).
 app.get('/admin/read-replica', requireAdmin, async (req, res) => {
@@ -1611,6 +1639,81 @@ app.post('/admin/collusion/clear', requireAdmin, async (req, res) => {
   res.json(cleared);
 });
 
+// Category taxonomy management (#118): CRUD operations for the optional
+// configurable category list. When empty, dispatch falls back to free-text
+// categories (backward compatible). When configured, all worker-registered
+// and payer-submitted categories are validated against this taxonomy.
+app.get('/admin/categories', requireAdmin, async (req, res) => {
+  res.json(await listCategories());
+});
+
+app.post('/admin/categories', requireAdmin, async (req, res) => {
+  const { category } = req.body || {};
+  if (!category || typeof category !== 'string' || !category.trim()) {
+    return res.status(400).json({ error: 'category must be a non-empty string' });
+  }
+  try {
+    res.status(201).json(await createCategoryAdmin(category));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/admin/categories/:category', requireAdmin, async (req, res) => {
+  try {
+    res.json(await deleteCategoryAdmin(req.params.category));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Feature flag management (#88): CRUD operations for gradual rollout of
+// routing/pricing behavior changes. Flags use deterministic hash-based
+// rollout (same targeting key always gets same treatment) with bounded
+// evaluation timeout, ensuring no unbounded latency impact on request paths.
+app.get('/admin/flags', requireAdmin, async (req, res) => {
+  res.json(await listAllFlags());
+});
+
+app.get('/admin/flags/:name', requireAdmin, async (req, res) => {
+  try {
+    res.json(await getFeatureFlag(req.params.name));
+  } catch (err) {
+    res.status(404).json({ error: err.message });
+  }
+});
+
+app.post('/admin/flags', requireAdmin, async (req, res) => {
+  const { name, enabled, default: defaultValue, rolloutPercentage } = req.body || {};
+  if (!name || typeof name !== 'string') {
+    return res.status(400).json({ error: 'name must be a non-empty string' });
+  }
+  try {
+    const flag = await setFeatureFlag(name, { enabled, default: defaultValue, rolloutPercentage });
+    res.status(201).json(flag);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.put('/admin/flags/:name', requireAdmin, async (req, res) => {
+  const { enabled, default: defaultValue, rolloutPercentage } = req.body || {};
+  try {
+    const flag = await setFeatureFlag(req.params.name, { enabled, default: defaultValue, rolloutPercentage });
+    res.json(flag);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/admin/flags/:name', requireAdmin, async (req, res) => {
+  try {
+    res.json(await deleteFeatureFlag(req.params.name));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 // ---------------------------------------------------------------------
 // Fiat rails — Arbiter is a CLIENT of one configured SEP-24/SEP-12 anchor
 // (see anchorClient.js), never a money transmitter itself. The frontend
@@ -1635,24 +1738,9 @@ app.get('/anchor/config', async (req, res) => {
   }
 });
 
-app.post('/anchor/report', rateLimited('anchor', byIp), async (req, res) => {
-  const { address, token, kind, status, amount, assetCode, anchorTransactionId, tier } = req.body || {};
-  if ((await verifySession(token)) !== address) {
-    return res.status(401).json({ error: 'a valid session token for this address is required — see POST /payers/:address/session or /workers/:address/session' });
-  }
-
-  try {
-    if (kind === 'kyc') {
-      await recordAnchorKyc(address, { status, tier });
-    } else {
-      if (!anchorTransactionId) return res.status(400).json({ error: 'anchorTransactionId is required for deposit/withdrawal reports' });
-      await recordAnchorTransaction(address, { kind, status, amount, assetCode, anchorTransactionId });
-    }
-    res.json({ ok: true });
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
-});
+// Session check, then validateAnchorReport() (#716): field-specific 400s,
+// nothing written on bad input, and a generic 500 on store failure.
+app.post('/anchor/report', rateLimited('anchor', byIp), createAnchorReportHandler({ verifySession }));
 
 if (faultInjector) mountFaultRoutes(app, faultInjector, requireAdmin);
 
@@ -1788,21 +1876,48 @@ const server = app.listen(config.port, () => {
 // start fulfillment only once the hold elapses. Anything still running at
 // the deadline falls back to the existing paths: the recovery sweep and
 // the contract's refund_timeout().
-let shuttingDown = false;
+//
+// drainServer() is shared by the signal path below and the crash path
+// (#718); whichever starts first owns the drain and the other awaits it.
+let drainPromise = null;
+function drainServer(reason, { timeoutMs, minWaitMs }) {
+  if (!drainPromise) {
+    drainPromise = (async () => {
+      fulfillmentDrain.beginDrain();
+      logger.info({ reason, inFlight: fulfillmentDrain.inFlightCount() }, 'draining before shutdown');
+      const result = await fulfillmentDrain.waitForIdle({ timeoutMs, minWaitMs });
+      if (result.drained) logger.info('drain complete');
+      else logger.warn({ inFlight: result.inFlight }, 'drain timed out with fulfillments still in flight');
+      server.close();
+    })();
+  }
+  return drainPromise;
+}
+
 async function drainAndExit(signal) {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  fulfillmentDrain.beginDrain();
-  logger.info({ signal, inFlight: fulfillmentDrain.inFlightCount() }, 'draining before shutdown');
-  const result = await fulfillmentDrain.waitForIdle({
+  await drainServer(signal, {
     timeoutMs: config.canary.drainTimeoutMs,
     minWaitMs: isCanary ? 0 : Number(config.undoWindowMs) || 0,
   });
-  if (result.drained) logger.info('drain complete');
-  else logger.warn({ inFlight: result.inFlight }, 'drain timed out with fulfillments still in flight');
-  server.close();
   await new Promise((resolve) => logger.flush(resolve));
   process.exit(0);
 }
 process.once('SIGTERM', () => drainAndExit('SIGTERM'));
 process.once('SIGINT', () => drainAndExit('SIGINT'));
+
+// Safety net for stray rejections/exceptions (#718): log once at fatal,
+// drain with a shorter cap than SIGTERM (no undo-window minimum, since the
+// process state is suspect), flush, exit 1. Installed only when this file is
+// the process entry point. Tests and scripts/boot-smoke-test.js import it as
+// a module, and there it would take over the test runner's own rejection
+// reporting.
+const isEntryPoint = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isEntryPoint) {
+  installCrashHandlers({
+    logger,
+    // The outer cap gets a second over the drain's own timeout so a drain
+    // that times out still reaches server.close() before exit.
+    timeoutMs: config.canary.crashDrainTimeoutMs + 1_000,
+    drain: (kind) => drainServer(kind, { timeoutMs: config.canary.crashDrainTimeoutMs, minWaitMs: 0 }),
+  });
+}

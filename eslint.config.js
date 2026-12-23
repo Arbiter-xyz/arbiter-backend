@@ -22,7 +22,7 @@ export default [
     rules: {
       'no-undef': 'error',
       'no-redeclare': 'error',
-      'no-unused-vars': ['warn', { args: 'none', varsIgnorePattern: '^_' }],
+      'no-unused-vars': 'error',
       'import/no-unresolved': 'error',
       'import/named': 'error',
     },
@@ -42,7 +42,7 @@ export default [
     rules: {
       'no-undef': 'error',
       'no-redeclare': 'error',
-      'no-unused-vars': ['warn', { args: 'none', varsIgnorePattern: '^_' }],
+      'no-unused-vars': 'error',
       'import/no-unresolved': 'error',
       'import/named': 'error',
     },

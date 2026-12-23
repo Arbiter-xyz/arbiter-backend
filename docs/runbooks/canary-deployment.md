@@ -42,7 +42,7 @@ And one for promotion and rollback:
 | Name | Purpose |
 | --- | --- |
 | `INSTANCE_ROLE` | `canary` on the canary service, `primary` (default) everywhere else |
-| `CANARY_READ_PATHS` | GET paths the canary serves; everything else is 503 |
+| `CANARY_READ_PATHS` | GET paths the canary serves; `:param` matches one segment, trailing `/*` matches a subtree, trailing slashes are normalized. `GET /metrics` is always allowed. Everything else is 503 |
 | `SIGNER_LOCK_TTL_MS` / `SIGNER_LOCK_WAIT_MS` | Platform-key lock lease, and how long a call waits for it |
 | `DRAIN_TIMEOUT_MS` | How long a stopping instance keeps running for in-flight questions |
 | `REDIS_URL` | **Must be the same Redis on both instances**: shared state and the signer lock live there |
@@ -78,7 +78,9 @@ Sign-off: preflight exits 0.
 ## Step 3: Shift read traffic
 
 Route a percentage of `GET /leaderboard` and `GET /stats` (and any other `CANARY_READ_PATHS`) to the
-canary in the platform's traffic-splitting config. Route **everything else** to the primary only.
+canary in the platform's traffic-splitting config. Patterns such as `/oracle/:jobId` or `/admin/*` are
+supported; a trailing slash is treated the same as no slash. `GET /metrics` is allowed regardless of
+`CANARY_READ_PATHS` so Prometheus can scrape both instances. Route **everything else** to the primary only.
 Anything misrouted to the canary gets a 503 with `Retry-After: 1` and `X-Arbiter-Instance-Role:
 canary` rather than being processed.
 
