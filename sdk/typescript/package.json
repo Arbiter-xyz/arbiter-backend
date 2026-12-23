@@ -45,6 +45,6 @@
   "devDependencies": {
     "@stellar/stellar-sdk": "^16.2.0",
     "@types/node": "^22.0.0",
-    "typescript": "^5.8.0"
+    "typescript": "^7.1.2"
   }
 }
