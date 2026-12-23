@@ -1,3 +1,4 @@
+import { config } from './config.js';
 import { store } from './store.js';
 
 /**
@@ -31,31 +32,69 @@ export async function isValidCategory(category, readStore = store) {
   return categories.includes(normalized);
 }
 
-/**
- * Create a new category. Validates that it's a non-empty string and not
- * already in the taxonomy.
- */
-export async function createCategory(category) {
-  const normalized = String(category).trim().toLowerCase();
-  if (normalized === '') {
-    throw new Error('category cannot be empty');
+
+export const MAX_CATEGORIES = 256;
+let pending = Promise.resolve();
+
+async function mutate(category, add) {
+  const name = String(category).trim().toLowerCase();
+  if (!name || (add && name.length > config.maxCategoryLength)) {
+    throw new Error('invalid category length');
   }
-  const existing = await getCategories();
-  if (existing.includes(normalized)) {
-    throw new Error(`category "${normalized}" already exists`);
+  const client = store.getClient?.();
+  if (client) {
+    // Keep the existing JSON array format so old deployments need no migration.
+    const status = await client.eval(`
+      local list = cjson.decode(redis.call('GET', KEYS[1]) or '[]')
+      local index
+      for i, value in ipairs(list) do
+        if value == ARGV[1] then index = i; break end
+      end
+      if ARGV[2] == 'add' then
+        if index then return 409 end
+        if #list >= tonumber(ARGV[3]) then return 400 end
+        table.insert(list, 1, ARGV[1])
+      else
+        if not index then return 404 end
+        table.remove(list, index)
+      end
+      redis.call('SET', KEYS[1], #list == 0 and '[]' or cjson.encode(list))
+      return 200
+    `, 1, CATEGORY_INDEX_KEY, name, add ? 'add' : 'remove', MAX_CATEGORIES);
+    if (status !== 200) fail(status, name);
+    return;
   }
-  await store.set(CATEGORY_INDEX_KEY, [normalized, ...existing]);
+  const operation = pending.then(async () => {
+    const list = await getCategories();
+    if (add && list.includes(name)) fail(409, name);
+    if (add && list.length >= MAX_CATEGORIES) fail(400, name);
+    if (!add && !list.includes(name)) fail(404, name);
+    await store.set(CATEGORY_INDEX_KEY, add ? [name, ...list] : list.filter(c => c !== name));
+  });
+  pending = operation.catch(() => {});
+  return operation;
 }
 
-/**
- * Delete a category from the taxonomy.
- */
-export async function deleteCategory(category) {
-  const normalized = String(category).trim().toLowerCase();
-  const existing = await getCategories();
-  const updated = existing.filter((c) => c !== normalized);
-  if (updated.length === existing.length) {
-    throw new Error(`category "${normalized}" not found`);
+function fail(status, name) {
+  const reason = { 409: 'already exists', 404: 'not found', 400: 'exceeds taxonomy capacity' };
+  throw Object.assign(new Error('category "' + name + '" ' + reason[status]), { status });
+}
+
+export const createCategory = category => mutate(category, true);
+export const deleteCategory = category => mutate(category, false);
+
+export async function validatePayerCategory(req, res, next) {
+  const category = req.body?.category;
+  if (category == null) return next();
+  try {
+    const taxonomy = await getCategories();
+    if (taxonomy.length) {
+      const normalized = typeof category === 'string' ? category.trim().toLowerCase() : '';
+      if (!taxonomy.includes(normalized)) return res.status(400).json({ error: 'unknown category' });
+      req.body.category = normalized;
+    }
+    return next();
+  } catch (err) {
+    return next(err);
   }
-  await store.set(CATEGORY_INDEX_KEY, updated);
 }

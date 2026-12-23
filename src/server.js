@@ -1,3 +1,4 @@
+import { validatePayerCategory } from './categories.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -420,7 +421,7 @@ app.post('/oracle/sandbox', refuseWhileDraining, rateLimited('sandbox', byIp), a
  * /oracle/metered route; fusing it into /oracle itself is the point —
  * "how you pay" shouldn't be a different URL than "what you're asking."
  */
-app.post('/oracle', refuseWhileDraining, rateLimited('oracle', byIp), async (req, res) => {
+app.post('/oracle', refuseWhileDraining, rateLimited('oracle', byIp), validatePayerCategory, async (req, res) => {
   const questionId = req.header('X-Question-Id');
   const paymentTx = req.header('X-Payment-Tx');
   const { question, tier, category, payerAddress, token, consensusMode, tolerance } = req.body || {};
@@ -612,7 +613,7 @@ app.get('/oracle/:jobId', async (req, res) => {
   return res.status(httpStatus).json({ jobId: req.params.jobId, ...job });
 });
 
-app.post('/oracle/:jobId/cancel', rateLimited('oracle', byIp), async (req, res) => {
+app.post('/oracle/:jobId/cancel', rateLimited('oracle', byIp), validatePayerCategory, async (req, res) => {
   const apiKeyAccountId = await resolveApiKey(req);
   const sessionToken = req.body?.token ?? req.body?.sessionToken ?? req.query?.token;
   const result = await cancelJob(req.params.jobId, { sessionToken, apiKeyAccountId });
@@ -716,7 +717,7 @@ app.get('/payers/:address/questions', rateLimited('teams', byIp), async (req, re
   });
 });
 
-app.post('/payers/:address/questions/:questionId/cancel', rateLimited('oracle', byIp), async (req, res) => {
+app.post('/payers/:address/questions/:questionId/cancel', rateLimited('oracle', byIp), validatePayerCategory, async (req, res) => {
   const sessionToken = req.body?.token ?? req.body?.sessionToken ?? req.query?.token;
   
   // Validate that the :address parameter matches the job's payer (for session-based auth)
@@ -1484,22 +1485,26 @@ app.get('/app/events', async (req, res) => {
   });
   res.flushHeaders();
 
+  let keepAlive;
+  let effective;
+  req.once('close', () => {
+    clearInterval(keepAlive);
+    unregisterWorker(workerId, res).catch(err => req.log.warn({ err, workerId }, 'failed to remove presence'));
+  });
   try {
-    await registerWorker(workerId, res, categories);
+    effective = await registerWorker(workerId, res, categories);
+    if (!effective || res.destroyed) return;
   } catch (err) {
     req.log.warn({ err, workerId }, 'failed to register worker presence');
+    return res.end();
   }
   // Shared-IP signal for collusion.js (stored only as an HMAC). Not awaited:
   // it's bookkeeping and must never delay the SSE handshake.
   recordWorkerIp(workerId, req.ip);
-  res.write(`event: connected\ndata: ${JSON.stringify({ workerId, categories })}\n\n`);
+  res.write(`event: connected\ndata: ${JSON.stringify({ workerId, ...effective })}\n\n`);
 
-  const keepAlive = setInterval(() => res.write(': keep-alive\n\n'), 15_000);
+  keepAlive = setInterval(() => res.write(': keep-alive\n\n'), 15_000);
 
-  req.on('close', () => {
-    clearInterval(keepAlive);
-    unregisterWorker(workerId);
-  });
 });
 
 app.post('/app/answer', rateLimited('answer', byIp), async (req, res) => {
@@ -1718,7 +1723,7 @@ app.post('/admin/categories', requireAdmin, async (req, res) => {
   try {
     res.status(201).json(await createCategoryAdmin(category));
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    res.status(err.status || 400).json({ error: err.message });
   }
 });
 
@@ -1726,7 +1731,7 @@ app.delete('/admin/categories/:category', requireAdmin, async (req, res) => {
   try {
     res.json(await deleteCategoryAdmin(req.params.category));
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    res.status(err.status || 400).json({ error: err.message });
   }
 });
 
