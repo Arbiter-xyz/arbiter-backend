@@ -13,7 +13,7 @@ import { store } from './store.js';
  * rewrites the whole array.
  */
 
-const AUDIT_LOG_KEY = 'audit-log';
+export const AUDIT_LOG_KEY = 'audit-log';
 const MAX_TRACKED_ENTRIES = 5_000;
 
 export async function appendAuditLog({ action, actor, target = null, metadata = null }) {

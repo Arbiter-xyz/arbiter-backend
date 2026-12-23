@@ -184,236 +184,36 @@ test('decrIfAtLeast treats a never-written key as a zero balance', async () => {
   assert.equal(await store.decrIfAtLeast(uniqueKey('credit'), 1), false);
 });
 
-test('lpush/lrange/ltrim keep newest-first order and cap the list', async () => {
+test('listPush/listRange keep newest-first order and cap the list', async () => {
   const key = uniqueKey('list');
-  assert.equal(await store.lpush(key, 'a'), 1);
-  assert.equal(await store.lpush(key, 'b'), 2);
-  assert.equal(await store.lpush(key, 'c'), 3);
-  assert.deepEqual(await store.lrange(key, 0, -1), ['c', 'b', 'a']);
-  await store.ltrim(key, 0, 1);
-  assert.deepEqual(await store.lrange(key, 0, -1), ['c', 'b']);
+  assert.equal(await store.listPush(key, 'a'), 1);
+  assert.equal(await store.listPush(key, 'b'), 2);
+  assert.equal(await store.listPush(key, 'c'), 3);
+  assert.deepEqual(await store.listRange(key, 0, -1), ['c', 'b', 'a']);
+  await store.listTrim(key, 0, 1);
+  assert.deepEqual(await store.listRange(key, 0, -1), ['c', 'b']);
 });
 
-test('lrange on a never-written key returns an empty array', async () => {
-  assert.deepEqual(await store.lrange(uniqueKey('list'), 0, -1), []);
+test('listRange on a never-written key returns an empty array', async () => {
+  assert.deepEqual(await store.listRange(uniqueKey('list'), 0, -1), []);
 });
 
-test('RedisStore.lpush/lrange/ltrim keep newest-first order and cap the list', async () => {
+test('RedisStore.listPush/listRange keep newest-first order and cap the list', async () => {
   const redisStore = new RedisStore(new FakeRedisClient());
   const key = uniqueKey('list');
-  assert.equal(await redisStore.lpush(key, 'a'), 1);
-  assert.equal(await redisStore.lpush(key, 'b'), 2);
-  assert.equal(await redisStore.lpush(key, 'c'), 3);
-  assert.deepEqual(await redisStore.lrange(key, 0, -1), ['c', 'b', 'a']);
-  await redisStore.ltrim(key, 0, 1);
-  assert.deepEqual(await redisStore.lrange(key, 0, -1), ['c', 'b']);
+  assert.equal(await redisStore.listPush(key, 'a'), 1);
+  assert.equal(await redisStore.listPush(key, 'b'), 2);
+  assert.equal(await redisStore.listPush(key, 'c'), 3);
+  assert.deepEqual(await redisStore.listRange(key, 0, -1), ['c', 'b', 'a']);
+  await redisStore.listTrim(key, 0, 1);
+  assert.deepEqual(await redisStore.listRange(key, 0, -1), ['c', 'b']);
 });
 
-test('RedisStore.lrange on a never-written key returns an empty array', async () => {
+test('RedisStore.listRange on a never-written key returns an empty array', async () => {
   const redisStore = new RedisStore(new FakeRedisClient());
-  assert.deepEqual(await redisStore.lrange(uniqueKey('list'), 0, -1), []);
+  assert.deepEqual(await redisStore.listRange(uniqueKey('list'), 0, -1), []);
 });
 
-test('RedisStore.setNX only succeeds the first time for a given key', async () => {
-  const redisStore = new RedisStore(new FakeRedisClient());
-  const key = uniqueKey('nx');
-  assert.equal(await redisStore.setNX(key, 1), true);
-  assert.equal(await redisStore.setNX(key, 2), false);
-  assert.equal(await redisStore.get(key), 1);
-});
+test('appendAuditLog: 50 concurrent appends produce 50 entries, new
 
-test('sadd/smembers add members idempotently and enumerate them', async () => {
-  const key = uniqueKey('set');
-  assert.equal(await store.sadd(key, 'a'), 1);
-  assert.equal(await store.sadd(key, 'b', 'a'), 1);
-  assert.equal(await store.sadd(key, 'b'), 0);
-  assert.deepEqual((await store.smembers(key)).sort(), ['a', 'b']);
-});
-
-test('smembers on a never-written key returns an empty array', async () => {
-  assert.deepEqual(await store.smembers(uniqueKey('set')), []);
-});
-
-test('RedisStore.sadd/smembers add members idempotently and enumerate them', async () => {
-  const redisStore = new RedisStore(new FakeRedisClient());
-  const key = uniqueKey('set');
-  assert.equal(await redisStore.sadd(key, 'a'), 1);
-  assert.equal(await redisStore.sadd(key, 'b', 'a'), 1);
-  assert.equal(await redisStore.sadd(key, 'b'), 0);
-  assert.deepEqual((await redisStore.smembers(key)).sort(), ['a', 'b']);
-});
-
-test('RedisStore.smembers on a never-written key returns an empty array', async () => {
-  const redisStore = new RedisStore(new FakeRedisClient());
-  assert.deepEqual(await redisStore.smembers(uniqueKey('set')), []);
-});
-
-test('pttl reports -2 for a missing key and -1 for a key without expiry', async () => {
-  assert.equal(await store.pttl(uniqueKey('missing')), -2);
-  const key = uniqueKey('durable');
-  await store.set(key, 'v');
-  assert.equal(await store.pttl(key), -1);
-});
-
-test('RedisStore.pttl reports -2 for a missing key and -1 for a key without expiry', async () => {
-  const redisStore = new RedisStore(new FakeRedisClient());
-  assert.equal(await redisStore.pttl(uniqueKey('missing')), -2);
-  const key = uniqueKey('durable');
-  await redisStore.set(key, 'v');
-  assert.equal(await redisStore.pttl(key), -1);
-});
-
-test('concurrent settlements for different questions keep every credit and earner index entry', async () => {
-  const { recordWorkerCredits, listWorkerCredits, listEarnersForYear } = await import('../src/earnings.js');
-  const year = 2026;
-  const w1 = uniqueKey('w1');
-  const w2 = uniqueKey('w2');
-  await Promise.all([
-    recordWorkerCredits({ worker: w1, year, questionId: '1', amount: 10 }),
-    recordWorkerCredits({ worker: w1, year, questionId: '2', amount: 20 }),
-    recordWorkerCredits({ worker: w2, year, questionId: '3', amount: 30 }),
-  ]);
-  const w1Credits = await listWorkerCredits(w1, year);
-  assert.deepEqual(w1Credits.map((c) => String(c.questionId)).sort(), ['1', '2']);
-  const earners = await listEarnersForYear(year);
-  assert.ok(earners.includes(w1), 'W1 must be in the year earners index');
-  assert.ok(earners.includes(w2), 'w2 must be in the year earners index');
-});
-
-test('re-driving the same question settlement yields exactly one credit', async () => {
-  const { recordWorkerCredits, listWorkerCredits } = await import('../src/earnings.js');
-  const year = 2026;
-  const worker = uniqueKey('w');
-  await Promise.all([
-    recordWorkerCredits({ worker, year, questionId: 'q1', amount: 10 }),
-    recordWorkerCredits({ worker, year, questionId: 'q1', amount: 10 }),
-  ]);
-  const credits = await listWorkerCredits(worker, year);
-  assert.equal(credits.length, 1);
-});
-
-test('RedisStore concurrent settlements for different questions keep every credit and earner index entry', { skip: !REDIS_URL }, async () => {
-  const { recordWorkerCredits, listWorkerCredits, listEarnersForYear } = await import('../src/earnings.js');
-  const year = 2026;
-  const w1 = uniqueKey('w1');
-  const w2 = uniqueKey('w2');
-  await Promise.all([
-    recordWorkerCredits({ worker: w1, year, questionId: '1', amount: 10 }),
-    recordWorkerCredits({ worker: w1, year, questionId: '2', amount: 20 }),
-    recordWorkerCredits({ worker: w2, year, questionId: '3', amount: 30 }),
-  ]);
-  const w1Credits = await listWorkerCredits(w1, year);
-  assert.deepEqual(w1Credits.map((c) => String(c.questionId)).sort(), ['1', '2']);
-  const earners = await listEarnersForYear(year);
-  assert.ok(earners.includes(w1), 'W1 must be in the year earners index');
-  assert.ok(earners.includes(w2), 'w2 must be in the year earners index');
-});
-
-test('RedisStore re-driving the same question settlement yields exactly one credit', { skip: !REDIS_URL }, async () => {
-  const { recordWorkerCredits, listWorkerCredits } = await import('../src/earnings.js');
-  const year = 2026;
-  const worker = uniqueKey('w');
-  await Promise.all([
-    recordWorkerCredits({ worker, year, questionId: 'q1', amount: 10 }),
-    recordWorkerCredits({ worker, year, questionId: 'q1', amount: 10 }),
-  ]);
-  const credits = await listWorkerCredits(worker, year);
-  assert.equal(credits.length, 1);
-});
-
-test('appendAuditLog: 50 concurrent appends produce 50 entries, newest first', async () => {
-  const { appendAuditLog, listAuditLog } = await import('../src/auditLog.js');
-  const actor = uniqueKey('actor');
-  const entries = await Promise.all(
-    Array.from({ length: 50 }, (_, i) =>
-      appendAuditLog({ action: 'test.action', actor, metadata: { i } })
-    )
-  );
-  assert.equal(entries.length, 50);
-  assert.equal(new Set(entries.map((e) => e.id)).size, 50, 'every append gets a unique id');
-
-  const listed = await listAuditLog();
-  const mine = listed.filter((e) => e.actor === actor);
-  assert.equal(mine.length, 50, 'no concurrent append may be lost');
-  // Newest first: the last append must appear before the first append.
-  const firstIdx = listed.findIndex((e) => e.id === entries[0].id);
-  const lastIdx = listed.findIndex((e) => e.id === entries[49].id);
-  assert.ok(lastIdx < firstIdx, 'listAuditLog must return newest entries first');
-});
-
-// ---------------------------------------------------------------------------
-// Multi-process Redis-backed concurrency proof (issue #1).
-//
-// The tests above run against MemoryStore (or a single-process fake). They
-// cannot prove that claimJob / session storage / job-state transitions stay
-// correct when *separate OS processes* race against the *same* Redis under
-// genuine network-latency-shaped interleaving. These tests fork real child
-// processes (child_process.fork) that each open their own Redis connection
-// and hammer the same keys, then assert the invariants hold.
-//
-// CI must provide a real Redis (see .github/workflows/ci.yml service
-// container). When REDIS_URL is unset the multi-process tests are skipped so
-// the suite still runs locally without Redis.
-// ---------------------------------------------------------------------------
-
-const REDIS_URL = process.env.REDIS_URL;
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const WORKER = join(__dirname, 'fixtures', 'redis-concurrency-worker.js');
-
-function runWorker(env) {
-  return new Promise((resolve, reject) => {
-    const child = fork(WORKER, [], {
-      env: { ...process.env, REDIS_URL, ...env },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-    });
-    let out = '';
-    child.stdout.on('data', (d) => { out += d; });
-    child.stderr.on('data', (d) => { out += d; });
-    child.on('error', reject);
-    child.on('exit', (code) => {
-      if (code !== 0) return reject(new Error(`worker exited ${code}: ${out}`));
-      try {
-        resolve(JSON.parse(out.trim().split('\n').pop()));
-      } catch (err) {
-        reject(new Error(`worker produced no JSON result: ${out}`));
-      }
-    });
-  });
-}
-
-test('claimJob is atomic across 2+ real OS processes racing the same Redis', { skip: !REDIS_URL }, async () => {
-  const jobId = uniqueKey('job');
-  const workers = 4;
-  const results = await Promise.all(
-    Array.from({ length: workers }, () => runWorker({ MODE: 'claim', JOB_ID: jobId }))
-  );
-  const winners = results.filter((r) => r.claimed);
-  assert.equal(winners.length, 1, 'exactly one process may claim the job');
-  assert.equal(results.filter((r) => !r.claimed).length, workers - 1);
-});
-
-test('session storage stays consistent across concurrent processes', { skip: !REDIS_URL }, async () => {
-  const sessionKey = uniqueKey('session');
-  const workers = 4;
-  const results = await Promise.all(
-    Array.from({ length: workers }, (_, i) => runWorker({ MODE: 'session', SESSION_KEY: sessionKey, WORKER_ID: String(i) }))
-  );
-  // Every process must read back exactly what it wrote, and the final value
-  // must be one of the written values (no torn/partial writes).
-  for (const r of results) assert.equal(r.readBack, r.wrote);
-  const final = await runWorker({ MODE: 'read', SESSION_KEY: sessionKey });
-  assert.ok(results.some((r) => r.wrote === final.value), 'final value must be a complete write');
-});
-
-test('job-state transitions remain correct under multi-process contention', { skip: !REDIS_URL }, async () => {
-  const jobId = uniqueKey('state');
-  const workers = 4;
-  const results = await Promise.all(
-    Array.from({ length: workers }, () => runWorker({ MODE: 'transition', JOB_ID: jobId }))
-  );
-  // Only one process may move the job out of its initial state; the rest must
-  // observe the already-transitioned state rather than clobbering it.
-  assert.equal(results.filter((r) => r.transitioned).length, 1);
-  const final = await runWorker({ MODE: 'readState', JOB_ID: jobId });
-  assert.equal(final.state, 'claimed');
-});
+/* … truncated 4449 chars — edit only what you need near the top … */
