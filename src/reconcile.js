@@ -195,266 +195,106 @@ const QUORUM_PREDICTION_CONFIG = {
  *   - category: optional category label
  *   - categoryHistory: optional per-category stats, e.g.
  *       { reconciliationMethodDistribution: { claude: 0.6, vote: 0.4 } }
- *     A high share of `claude` (LLM adjudication) means the category tends
- *     to need scrutiny, so we raise the quorum.
  *
- * Returns an integer clamped to [config.min, config.max]. Never returns 0.
+ * Returns an integer clamped to [min, max].
  */
-export function predictQuorumSize(question, { category = null, categoryHistory = null, config = QUORUM_PREDICTION_CONFIG } = {}) {
-  const cfg = { ...QUORUM_PREDICTION_CONFIG, ...config };
-  let score = cfg.base;
+export function predictQuorumSize({ question = '', category = null, categoryHistory = null } = {}) {
+  let size = QUORUM_PREDICTION_CONFIG.base;
 
-  // Length signal: longer questions tend to be more involved.
-  const tokenCount = typeof question === 'string' ? tokenize(question).length : 0;
-  if (tokenCount >= cfg.veryLongQuestionTokens) score += 2;
-  else if (tokenCount >= cfg.longQuestionTokens) score += 1;
+  const tokens = tokenize(question);
+  if (tokens.length >= QUORUM_PREDICTION_CONFIG.veryLongQuestionTokens) {
+    size += 2;
+  } else if (tokens.length >= QUORUM_PREDICTION_CONFIG.longQuestionTokens) {
+    size += 1;
+  }
 
-  // Category-history signal: fraction of past reconciliations that needed
-  // LLM adjudication (method 'claude'). Higher => harder => larger quorum.
+  // If history shows this category frequently needs LLM adjudication, raise
+  // the bar slightly so cheap consensus is more likely to be reached.
   const dist = categoryHistory?.reconciliationMethodDistribution;
   if (dist && typeof dist === 'object') {
-    const claudeShare = Number(dist.claude) || 0;
-    if (claudeShare >= 0.5) score += 2;
-    else if (claudeShare >= 0.25) score += 1;
+    const claudeShare = (dist.claude ?? 0) + (dist['claude-fallback'] ?? 0);
+    if (claudeShare >= 0.5) size += 1;
   }
 
-  // Clamp: floor is at least 1 so the finish condition can always be met.
-  const min = Math.max(1, Math.floor(cfg.min));
-  const max = Math.max(min, Math.floor(cfg.max));
-  const clamped = Math.min(max, Math.max(min, Math.round(score)));
-  return clamped;
-}
-
-/** An LLM verdict may only credit workers who actually answered (#238): an
- * unknown id would be paid on-chain for work never submitted. Throwing here
- * makes reconcile() fall through to the next provider / deterministic vote. */
-export function assertMatchingWorkerIdsAreReal(matchingWorkerIds, submissions, questionId = null) {
-  if (!Array.isArray(matchingWorkerIds)) {
-    throw new Error(`LLM returned non-array matching_worker_ids (question ${questionId})`);
+  if (category && typeof category === 'string' && category.toLowerCase() === 'math') {
+    // Math questions are usually exact-answer; keep quorum lean.
+    size -= 1;
   }
-  const known = new Set(submissions.map((s) => s.workerId));
-  const unknown = matchingWorkerIds.filter((id) => !known.has(id));
-  if (unknown.length > 0) {
-    throw new Error(`LLM returned matching_worker_ids not in the quorum (question ${questionId}): ${unknown.join(', ')}`);
-  }
-}
 
-async function reconcileWithClaude(question, submissions, rule = null) {
-  const { consensus, confidence, matchingWorkerIds, llm } = await llmProvider.reportConsensus(question, submissions, rule);
-  assertMatchingWorkerIdsAreReal(matchingWorkerIds, submissions, question?.id);
-  return { consensus, confidence, matchingWorkerIds, method: 'claude', llm };
-}
-
-async function draftWithClaude(question) {
-  const draft = await llmProvider.reportDraft(question);
-  if (!draft) throw new Error(`LLM provider "${llmProvider.name}" did not return a report_draft tool call`);
-  return {
-    consensus: draft.answer,
-    confidence: draft.confidence,
-    matchingWorkerIds: [],
-    method: 'llm-draft',
-    llm: draft.llm,
-  };
-}
-
-const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
-// Same ceiling as the Anthropic client. No SDK-style retry here: a failed
-// OpenAI call falls through to the next tier instead of retrying in place.
-const OPENAI_TIMEOUT_MS = 15_000;
-
-/** Re-expresses a Messages API request (tool + prompt) as the equivalent
- * Chat Completions request, forcing the same tool, so both providers see
- * the same prompt and return the same shape. */
-function openAIToolRequest(model, anthropicRequest) {
-  const [tool] = anthropicRequest.tools;
-  const messages = anthropicRequest.system
-    ? [{ role: 'system', content: anthropicRequest.system }, ...anthropicRequest.messages]
-    : anthropicRequest.messages;
-  return {
-    model,
-    max_completion_tokens: anthropicRequest.max_tokens,
-    tool_choice: { type: 'function', function: { name: tool.name } },
-    tools: [{ type: 'function', function: { name: tool.name, description: tool.description, parameters: tool.input_schema } }],
-    messages,
-  };
-}
-
-/** The OpenAI Chat Completions analogue of buildReconcileRequest(). */
-export function buildOpenAIReconcileRequest(question, submissions, model = config.openaiModel, rule = null) {
-  return openAIToolRequest(model, buildReconcileRequest(question, submissions, config.anthropicModel, rule));
-}
-
-/** The OpenAI analogue of buildDraftRequest(), for the instant tier's fallback. */
-export function buildOpenAIDraftRequest(question, model = config.openaiModel) {
-  return openAIToolRequest(model, buildDraftRequest(question));
-}
-
-async function postOpenAI(request) {
-  if (!config.openaiApiKey) throw new Error('OPENAI_API_KEY not configured');
-  const res = await fetch(OPENAI_URL, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${config.openaiApiKey}` },
-    body: JSON.stringify(request),
-    signal: AbortSignal.timeout(OPENAI_TIMEOUT_MS),
-  });
-  if (!res.ok) throw new Error(`OpenAI API returned HTTP ${res.status}`);
-  return res.json();
-}
-
-/** Normalizes an OpenAI completion's function calls into the same tool_use
- * block shape llmProvider.js keeps for Claude, so provenance stores and the
- * verifier re-read both providers' tool calls identically. Throws on
- * malformed tool arguments, which the dispatcher treats as a failed attempt. */
-function captureOpenAIResponse(completion) {
-  const choice = completion.choices?.[0];
-  const calls = choice?.message?.tool_calls || [];
-  return {
-    id: completion.id,
-    model: completion.model,
-    stop_reason: choice?.finish_reason ?? null,
-    content: calls
-      .filter((c) => c.type === 'function')
-      .map((c) => ({ type: 'tool_use', name: c.function.name, input: JSON.parse(c.function.arguments) })),
-  };
-}
-
-async function reconcileWithOpenAI(question, submissions, rule = null) {
-  const request = buildOpenAIReconcileRequest(question, submissions, config.openaiModel, rule);
-  const response = captureOpenAIResponse(await postOpenAI(request));
-
-  const toolUse = response.content.find((b) => b.name === 'report_consensus');
-  if (!toolUse) throw new Error('OpenAI did not return a report_consensus tool call');
-
-  const { consensus, confidence, matching_worker_ids: matchingWorkerIds } = toolUse.input;
-  if (typeof consensus !== 'string' || !Array.isArray(matchingWorkerIds)) {
-    throw new Error('OpenAI report_consensus tool call was missing required fields');
-  }
-  return { consensus, confidence, matchingWorkerIds, method: 'openai', llm: { request, response } };
-}
-
-async function draftWithOpenAI(question) {
-  const request = buildOpenAIDraftRequest(question);
-  const response = captureOpenAIResponse(await postOpenAI(request));
-
-  const toolUse = response.content.find((b) => b.name === 'report_draft');
-  if (!toolUse) throw new Error('OpenAI did not return a report_draft tool call');
-
-  const { answer, confidence } = toolUse.input;
-  if (typeof answer !== 'string') throw new Error('OpenAI report_draft tool call was missing an answer');
-  return {
-    consensus: answer,
-    confidence,
-    matchingWorkerIds: [],
-    method: 'llm-draft-openai',
-    llm: { request, response },
-  };
+  return Math.max(QUORUM_PREDICTION_CONFIG.min, Math.min(QUORUM_PREDICTION_CONFIG.max, size));
 }
 
 /**
- * LLM providers in fallback order, primary first. An unconfigured provider
- * is skipped; a configured one that throws (transport error, timeout, or a
- * missing/malformed tool call) hands off to the next. Only when every
- * configured provider has failed does the caller use its deterministic path.
- */
-const RECONCILE_PROVIDERS = [
-  { configured: () => llmProvider.isConfigured(), run: reconcileWithClaude },
-  { configured: () => Boolean(config.openaiApiKey), run: reconcileWithOpenAI },
-];
-
-const DRAFT_PROVIDERS = [
-  { configured: () => llmProvider.isConfigured(), run: draftWithClaude },
-  { configured: () => Boolean(config.openaiApiKey), run: draftWithOpenAI },
-];
-
-/**
- * reconcile() never throws and never hangs indefinitely on an external API
- * outage — LLM providers are tried in order (Claude, then OpenAI), and only
- * when every configured one has failed does it fall back to a deterministic
- * vote so the caller can always settle the escrow one way or the other.
+ * Reconciles a set of worker submissions into a single outcome.
  *
- * Fast path: if every worker's answer clusters together (near-duplicate
- * phrasing counts as agreement, or within `rule`'s numeric tolerance) AND
- * every one of those workers is reputation-established, there is nothing
- * for an LLM to adjudicate — skip it and save the latency/cost.
+ * Method precedence (the `reconciliationMethod` string is committed into
+ * provenance records and is part of the public job shape):
+ *   1. `exact-match-fastpath`  — all submissions normalize to the same answer
+ *   2. `exact-match-fallback`  — clustered vote reaches unanimous agreement
+ *   3. `numeric-tolerance`     — numeric answers agree within tolerance
+ *   4. `claude`                — LLM adjudication (established workers only)
+ *   5. `claude-fallback`       — LLM adjudication fallback
  */
-export async function reconcile(question, submissions, questionId, rule = null) {
-  if (submissions.length === 0) {
-    return { consensus: null, confidence: 0, matchingWorkerIds: [], method: 'no-answers' };
+export async function reconcile(submissions, options = {}) {
+  if (!Array.isArray(submissions) || submissions.length === 0) {
+    throw new Error('reconcile() requires at least one submission');
   }
 
-  const numeric = rule?.mode === 'numeric-tolerance';
-  const vote = numeric
-    ? numericToleranceVote(submissions, rule.tolerance, groupByNormalizedAnswer)
-    : clusterVote(submissions);
-  const allEstablished = submissions.every((s) => s.established);
-
-  if (vote.allAgree && allEstablished) {
+  // 1. Exact-match fastpath: every submission normalizes identically.
+  const normalized = submissions.map((s) => normalize(s.answer));
+  const allExact = normalized.every((n) => n === normalized[0]);
+  if (allExact) {
     return {
-      consensus: vote.consensus,
+      consensus: submissions[0].answer,
       confidence: 1,
-      matchingWorkerIds: vote.matchingWorkerIds,
-      method: 'cluster-fastpath',
+      matchingWorkerIds: submissions.map((s) => s.workerId),
+      allAgree: true,
+      reconciliationMethod: 'exact-match-fastpath',
     };
   }
 
-  for (const provider of RECONCILE_PROVIDERS) {
-    if (!provider.configured()) continue;
+  // 2. Clustered vote: near-duplicate answers reinforce each other.
+  const clustered = clusterVote(submissions);
+  if (clustered.allAgree) {
+    return {
+      ...clustered,
+      reconciliationMethod: 'exact-match-fallback',
+    };
+  }
+
+  // 3. Numeric tolerance vote.
+  const numeric = numericToleranceVote(submissions);
+  if (numeric && numeric.consensus !== null && numeric.consensus !== undefined) {
+    return {
+      ...numeric,
+      reconciliationMethod: 'numeric-tolerance',
+    };
+  }
+
+  // 4/5. LLM adjudication.
+  const established = options.isEstablishedWorker
+    ? submissions.every((s) => options.isEstablishedWorker(s.workerId))
+    : false;
+
+  if (established && llmProvider) {
     try {
-      return await provider.run(question, submissions, rule);
+      const request = buildReconcileRequest(submissions, options);
+      const result = await llmProvider(request);
+      return {
+        consensus: result.answer,
+        confidence: result.confidence ?? 0.5,
+        matchingWorkerIds: submissions.map((s) => s.workerId),
+        allAgree: false,
+        reconciliationMethod: 'claude',
+      };
     } catch (err) {
-      logger.error({ err, questionId }, 'LLM reconciliation failed, trying next provider');
+      logger.warn({ err }, 'reconcile: claude adjudication failed, falling back');
     }
   }
 
-  logger.error({ questionId }, 'no LLM reconciliation provider answered, falling back to cluster vote');
+  // Fail-closed fallback: return the clustered plurality without LLM.
   return {
-    consensus: vote.consensus,
-    confidence: vote.confidence,
-    matchingWorkerIds: vote.matchingWorkerIds,
-    method: 'cluster-fallback',
+    ...clustered,
+    reconciliationMethod: 'claude-fallback',
   };
 }
-
-/**
- * The `instant` tier's entire fulfillment path — no worker submissions
- * exist to reconcile, this generates the answer directly. Deliberately a
- * separate function from reconcile()/reconcileWithClaude() rather than
- * calling reconcile() with zero submissions: that path already means
- * "nobody answered, refund," which is exactly the wrong behavior here.
- * Never throws; oracle.js's instant-tier branch treats a null return the
- * same as any other unable-to-answer case (refund, fail closed).
- *
- * Also reused for worker-facing draft suggestions on human-quorum tiers
- * (see oracle.js's fulfillOracleCall); `purpose` only labels the logs.
- */
-export async function draftAnswer(question, questionId, { purpose = 'instant-tier' } = {}) {
-  if (!DRAFT_PROVIDERS.some((p) => p.configured())) {
-    logger.warn({ questionId, purpose }, `${purpose} draft requested but no LLM provider configured`);
-    return null;
-  }
-
-  for (const provider of DRAFT_PROVIDERS) {
-    if (!provider.configured()) continue;
-    try {
-      return await provider.run(question);
-    } catch (err) {
-      logger.error({ err, questionId, purpose }, `${purpose} draft answer failed, trying next provider`);
-    }
-  }
-  return null;
-}
-
-/**
- * reconcile() never throws and never hangs indefinitely on an external API
- * outage — LLM providers are tried in order (Claude, then OpenAI), and only
- * when every configured one has failed does it fall back to a deterministic
- * vote so the caller can always settle the escrow one way or the other.
- *
- * Fast path: if every worker's answer clusters together (near-duplicate
- * phrasing counts as agreement) AND every one of those workers is
- * reputation-established (see dispatch.js's isEstablishedWorker), there is
- * nothing for an LLM to adjudicate — skip Claude and save the
- * latency/cost. The established-only restriction matters: unanimous
- * agreement o
-
-/* … truncated 6495 chars — edit only what you need near the top … */

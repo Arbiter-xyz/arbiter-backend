@@ -6,7 +6,9 @@ import {
   verifySession,
   revokeSession,
   mountSessionRoutes,
+  acceptedSessionSecrets,
 } from '../src/workerAuth.js';
+import config from '../src/config.js';
 
 // In-memory store stub matching the subset of the store API used by
 // workerAuth (get/set with optional TTL).
@@ -75,6 +77,45 @@ test('revocation marker TTL equals remaining token lifetime', async () => {
     Math.abs(remaining - ttlSeconds) <= 2,
     `expected TTL ~${ttlSeconds}s, got ${remaining}s`,
   );
+});
+
+test('acceptedSessionSecrets delegates to config.session.secrets', () => {
+  const originalSecrets = config.session.secrets;
+  const originalNow = Date.now;
+  const fixedNow = 1_700_000_000_000;
+  const expected = ['secret-a', 'secret-b'];
+
+  try {
+    Date.now = () => fixedNow;
+    config.session.secrets = expected;
+
+    assert.deepEqual(acceptedSessionSecrets(), expected);
+    assert.deepEqual(acceptedSessionSecrets(fixedNow), expected);
+  } finally {
+    config.session.secrets = originalSecrets;
+    Date.now = originalNow;
+  }
+});
+
+test('session secret grace window boundary: exact deadline accepted, +1 ms rejected', () => {
+  const originalSecrets = config.session.secrets;
+  const originalNow = Date.now;
+  const rotatedAt = 1_700_000_000_000;
+  const graceMs = 60_000;
+
+  try {
+    config.session.secrets = ['current-secret', 'previous-secret'];
+    const deadline = rotatedAt + graceMs;
+
+    Date.now = () => deadline;
+    assert.deepEqual(acceptedSessionSecrets(), ['current-secret', 'previous-secret']);
+
+    Date.now = () => deadline + 1;
+    assert.deepEqual(acceptedSessionSecrets(), ['current-secret']);
+  } finally {
+    config.session.secrets = originalSecrets;
+    Date.now = originalNow;
+  }
 });
 
 test('revoke route returns 401 for a token of another address', async () => {

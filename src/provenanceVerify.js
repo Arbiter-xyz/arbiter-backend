@@ -171,14 +171,22 @@ export function verifyProvenance({ record, hash }, { expectedHash } = {}) {
  * `{ contractId, functionName, questionId, workers, losingWorkers }`.
  */
 export function extractContractCall(envelope) {
+  // stellar-sdk 17 (#228): XDR unions are plain objects tagged by `.type`
+  // with their arm as a named property, and struct fields are properties,
+  // not the accessor methods (`.switch()`, `.tx()`, ...) of earlier versions.
   let env = typeof envelope === 'string' ? xdr.TransactionEnvelope.fromXDR(envelope, 'base64') : envelope;
-  if (env.switch().name === 'envelopeTypeTxFeeBump') env = env.feeBump().tx().innerTx();
-  const tx = env.switch().name === 'envelopeTypeTx' ? env.v1().tx() : env.v0().tx();
-  const invoke = tx.operations()[0].body().invokeHostFunctionOp().hostFunction().invokeContract();
-  const args = invoke.args().map((a) => scValToNative(a));
+  if (env.type === 'envelopeTypeTxFeeBump') env = env.feeBump.tx.innerTx;
+  const tx = env.type === 'envelopeTypeTx' ? env.v1.tx : env.v0.tx;
+  const body = tx.operations[0]?.body;
+  const hostFunction = body?.type === 'invokeHostFunction' ? body.invokeHostFunctionOp.hostFunction : null;
+  if (hostFunction?.type !== 'hostFunctionTypeInvokeContract') {
+    throw new Error('settlement transaction is not a contract invocation');
+  }
+  const invoke = hostFunction.invokeContract;
+  const args = invoke.args.map((a) => scValToNative(a));
   return {
-    contractId: Address.fromScAddress(invoke.contractAddress()).toString(),
-    functionName: invoke.functionName().toString(),
+    contractId: Address.fromScAddress(invoke.contractAddress).toString(),
+    functionName: invoke.functionName.toString(),
     questionId: args[0] !== undefined ? String(args[0]) : null,
     workers: Array.isArray(args[1]) ? args[1].map(String) : [],
     losingWorkers: Array.isArray(args[2]) ? args[2].map(String) : [],

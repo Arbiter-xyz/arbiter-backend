@@ -5,6 +5,8 @@ import * as metered from '../src/metered.js';
 
 // No network access: stub the on-chain balance reader before exercising
 // getMeteredBalance so the test only covers the formatting logic.
+// ESM namespace exports are read-only, so use mock.module instead of
+// reassigning metered.getBalanceOnChain.
 const originalGetBalanceOnChain = metered.getBalanceOnChain;
 
 test.after(() => {
@@ -43,12 +45,12 @@ test('getMeteredBalance formats stroops via stroopsToUsdc', async () => {
   const payerAddress = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
   const stroops = 12_345_678n;
 
-  metered.getBalanceOnChain = async (address) => {
-    assert.equal(address, payerAddress);
-    return stroops;
-  };
-
-  const result = await metered.getMeteredBalance(payerAddress);
+  const result = await metered.getMeteredBalance(payerAddress, {
+    getBalanceOnChain: async (address) => {
+      assert.equal(address, payerAddress);
+      return stroops;
+    },
+  });
 
   assert.equal(result.payerAddress, payerAddress);
   assert.equal(result.balanceStroops, stroops.toString());

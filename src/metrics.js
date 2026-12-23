@@ -207,6 +207,14 @@ export const buildInfo = new client.Gauge({
   registers: [registry],
 });
 
+// --- Auto-withdraw sweep index (autoWithdraw.js) ---------------------------
+
+export const autoWithdrawIndexSize = new client.Gauge({
+  name: 'arbiter_auto_withdraw_index_size',
+  help: 'Number of workers currently tracked in the auto-withdraw sweep index.',
+  registers: [registry],
+});
+
 // Label values a recovery sweep can emit — initialised to 0 up front so an
 // alert on "> 0" has a series to evaluate from the first scrape instead of
 // relying on absent() gymnastics.
@@ -215,4 +223,25 @@ for (const reason of RECOVERY_REASONS) {
   recoveryActionable.set({ reason }, 0);
   recoveryRefundsTotal.inc({ reason, result: 'ok' }, 0);
   recoverySweepFailuresTotal.inc({ reason }, 0);
+}
+
+/** Records an admin-signed contract call's outcome. */
+export function recordAdminInvocation(method, ok) {
+  adminInvocationsTotal.inc({ method, result: ok ? 'ok' : 'error' });
+}
+
+/** Folds a job scan (see healthProbes.js) into the in-flight gauges. */
+export function recordJobScan(jobs, now = Date.now()) {
+  const byStatus = new Map();
+  let oldestCreatedAt = null;
+  for (const job of jobs) {
+    if (!job || job.status === 'settled') continue;
+    byStatus.set(job.status, (byStatus.get(job.status) || 0) + 1);
+    if (oldestCreatedAt === null || job.createdAt < oldestCreatedAt) oldestCreatedAt = job.createdAt;
+  }
+  // Reset every known status to 0 before rebuilding, so a status that drained
+  // since the last scan doesn't leave a stale non-zero series behind.
+  jobsInflight.reset();
+  for (const [status, count] of byStatus) jobsInflight.set({ status }, count);
+  oldestInflightJobAge.set(oldestCreatedAt === null ? 0 : ms(now - oldestCreatedAt));
 }
