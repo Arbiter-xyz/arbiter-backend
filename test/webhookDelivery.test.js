@@ -261,3 +261,24 @@ test('settlement completes normally, and promptly, even when every delivery fail
   assert.equal(r.requests.length, 3); // ...and then stop
   assert.equal((await getJob(jobId)).outcome, 'refund_pending_timeout'); // settlement state untouched
 });
+
+
+test('concurrent deliveries to one webhook count both without losing an increment (#736)', async () => {
+  const r = await receiver([200, 200]);
+  const o = owner();
+  await registerWebhook(o, r.url);
+  const [target] = await getDeliveryTargets(o);
+  const events = [buildSettlementEvent('c1', { status: 'settled' }), buildSettlementEvent('c2', { status: 'settled' })];
+
+  const results = await Promise.all(events.map((event) => deliverWithRetry(target, event)));
+  await r.close();
+
+  assert.deepEqual(results.map((x) => x.ok), [true, true]);
+  const [listed] = await listWebhooks(o);
+  assert.equal(listed.lastDelivery.delivered, 2);
+  assert.equal(listed.lastDelivery.failed, 0);
+  assert.equal(listed.lastDelivery.lastOutcome, 'delivered');
+  assert.equal(listed.lastDelivery.lastStatus, 200);
+  assert.equal(listed.lastDelivery.lastError, null);
+  assert.ok(events.some((e) => e.id === listed.lastDelivery.lastEventId));
+});
