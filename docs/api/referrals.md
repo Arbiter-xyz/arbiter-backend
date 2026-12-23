@@ -4,6 +4,8 @@ This page documents the referral endpoints and the one-call worker onboarding fl
 
 Referral codes are tied to a real Stellar address. Minting and viewing your own referrals always requires a session token — there is no test-string convenience here, same as private pools. Onboarding proves control of the **new** address the same way: the challenge is signed offline, so it works before the account exists on-chain.
 
+> For the gasless relay routes that submit the onboarding transaction (`/sponsor/onboard/build`, `/sponsor/onboard/submit`), see [Gasless Relay (`/sponsor`)](./sponsor.md).
+
 ## Routes at a glance
 
 | Method | Path | Auth | Purpose |

@@ -1,67 +1,108 @@
-import { test } from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
-import { levelForXp, evaluateBadges, buildProfile } from '../src/gamification.js';
+import {
+  buildContext,
+  buildProfile,
+  evaluateBadges,
+  computeXp,
+  levelForXp,
+  xpForLevel,
+  BADGES,
+} from '../src/gamification.js';
 
-test('levelForXp: starts at level 1 for zero/negative xp', () => {
-  assert.equal(levelForXp(0), 1);
-  assert.equal(levelForXp(-10), 1);
+const DAY = 24 * 60 * 60 * 1000;
+
+function makeActivity(days, longestStreak = 0) {
+  return { days, longestStreak };
+}
+
+function makeReputation(total, matched) {
+  return { total, matched };
+}
+
+test('buildContext: derives match ratio, streak and perfect days', () => {
+  const now = Date.UTC(2024, 0, 10, 12);
+  const days = {
+    '2024-01-08': { answered: 10, matched: 10 },
+    '2024-01-09': { answered: 4, matched: 3 },
+    '2024-01-10': { answered: 2, matched: 2 },
+  };
+  const ctx = buildContext(makeReputation(16, 15), makeActivity(days), now);
+  assert.equal(ctx.total, 16);
+  assert.equal(ctx.matched, 15);
+  assert.equal(ctx.matchRatio, 15 / 16);
+  assert.equal(ctx.currentStreak, 3);
+  assert.equal(ctx.longestStreak, 3);
+  assert.equal(ctx.perfectDays, 1);
 });
 
-test('levelForXp: is monotonic non-decreasing', () => {
-  let prev = levelForXp(0);
-  for (let xp = 0; xp <= 5000; xp += 25) {
-    const level = levelForXp(xp);
-    assert.ok(level >= prev, `level dropped at xp=${xp}`);
-    prev = level;
-  }
-});
-
-test('levelForXp: level boundaries are consistent', () => {
-  // Find the first xp that reaches each level and confirm the level holds
-  // until the next threshold, and that the threshold is the minimum xp.
-  let lastLevel = levelForXp(0);
-  let threshold = 0;
-  for (let xp = 1; xp <= 5000; xp += 1) {
-    const level = levelForXp(xp);
-    if (level !== lastLevel) {
-      assert.equal(level, lastLevel + 1, 'levels should increase by one');
-      assert.equal(levelForXp(xp - 1), lastLevel, 'threshold must be minimal');
-      threshold = xp;
-      lastLevel = level;
-    }
-  }
-  assert.ok(threshold > 0, 'expected at least one level threshold');
+test('evaluateBadges: awards badges when thresholds are met', () => {
+  const now = Date.UTC(2024, 0, 10, 12);
+  const days = {
+    '2024-01-08': { answered: 10, matched: 10 },
+    '2024-01-09': { answered: 10, matched: 10 },
+    '2024-01-10': { answered: 10, matched: 10 },
+  };
+  const ctx = buildContext(makeReputation(30, 30), makeActivity(days), now);
+  const { badges, newlyEarned } = evaluateBadges(ctx, {}, now);
+  const byId = Object.fromEntries(badges.map((b) => [b.id, b]));
+  assert.equal(byId['first-answer'].earned, true);
+  assert.equal(byId['ten-answers'].earned, true);
+  assert.equal(byId['perfect-day'].earned, true);
+  assert.equal(byId['sharpshooter'].earned, false);
+  assert.ok(newlyEarned.includes('first-answer'));
+  assert.ok(newlyEarned.includes('ten-answers'));
+  assert.ok(newlyEarned.includes('perfect-day'));
 });
 
 test('evaluateBadges: awarding is idempotent', () => {
-  const profile = buildProfile({ xp: 1000, streak: 10 });
-  const first = evaluateBadges(profile);
-  const second = evaluateBadges(first);
-  assert.deepEqual(
-    [...second.badges].sort(),
-    [...first.badges].sort(),
-    're-evaluating badges must not duplicate awards'
-  );
-  assert.equal(second.badges.length, new Set(second.badges).size);
-});
-
-test('evaluateBadges: streak-based badges awarded at thresholds', () => {
-  const low = evaluateBadges(buildProfile({ xp: 0, streak: 0 }));
-  const high = evaluateBadges(buildProfile({ xp: 0, streak: 100 }));
-  assert.ok(
-    high.badges.length >= low.badges.length,
-    'higher streak should not lose badges'
-  );
-  for (const badge of low.badges) {
-    assert.ok(high.badges.includes(badge), `badge ${badge} lost at higher streak`);
+  const now = Date.UTC(2024, 0, 10, 12);
+  const days = {
+    '2024-01-08': { answered: 10, matched: 10 },
+    '2024-01-09': { answered: 10, matched: 10 },
+    '2024-01-10': { answered: 10, matched: 10 },
+  };
+  const ctx = buildContext(makeReputation(30, 30), makeActivity(days), now);
+  const first = evaluateBadges(ctx, {}, now);
+  const earnedAt = {};
+  for (const b of first.badges) if (b.earned) earnedAt[b.id] = b.earnedAt;
+  const second = evaluateBadges(ctx, earnedAt, now + DAY);
+  assert.deepEqual(second.newlyEarned, []);
+  for (const b of second.badges) {
+    if (earnedAt[b.id]) assert.equal(b.earnedAt, earnedAt[b.id]);
   }
 });
 
-test('buildProfile: returns a profile with expected shape', () => {
-  const profile = buildProfile({ xp: 250, streak: 3 });
-  assert.equal(typeof profile, 'object');
-  assert.ok(Array.isArray(profile.badges));
-  assert.equal(profile.xp, 250);
-  assert.equal(profile.streak, 3);
-  assert.equal(profile.level, levelForXp(250));
+test('buildProfile: computes xp, level and badge summary', () => {
+  const now = Date.UTC(2024, 0, 10, 12);
+  const days = {
+    '2024-01-08': { answered: 10, matched: 10 },
+    '2024-01-09': { answered: 10, matched: 10 },
+    '2024-01-10': { answered: 10, matched: 10 },
+  };
+  const profile = buildProfile({
+    workerId: 'w1',
+    reputation: makeReputation(30, 30),
+    activity: makeActivity(days),
+    now,
+  });
+  const ctx = buildContext(makeReputation(30, 30), makeActivity(days), now);
+  assert.equal(profile.workerId, 'w1');
+  assert.equal(profile.xp, computeXp(ctx));
+  assert.equal(profile.level, levelForXp(profile.xp));
+  assert.equal(profile.streak.current, 3);
+  assert.equal(profile.streak.longest, 3);
+  assert.equal(profile.earnedCount, profile.badges.filter((b) => b.earned).length);
+  assert.ok(profile.newlyEarned.length > 0);
+  assert.equal(profile.levelProgress.nextLevelAt, xpForLevel(profile.level + 1));
+});
+
+test('BADGES catalog exposes progress targets', () => {
+  const ctx = buildContext(makeReputation(0, 0), makeActivity({}), Date.now());
+  for (const badge of BADGES) {
+    const [current, target] = badge.progress(ctx);
+    assert.equal(typeof current, 'number');
+    assert.equal(typeof target, 'number');
+    assert.ok(target > 0);
+  }
 });

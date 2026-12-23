@@ -1,0 +1,38 @@
+# Example Prometheus scrape configuration for arbiter-backend.
+#
+# This file is an example only — merge its contents into your prometheus.yml
+# (or include it via your Prometheus deployment tooling).
+#
+# Validate with:
+#   promtool check config ops/observability/prometheus/scrape-config.example.yml
+# (promtool accepts a config without a global: block; add one if your
+# deployment requires it.)
+
+# Load the alert rules shipped alongside this example. The path below assumes
+# alerts.yml has been mounted at /etc/prometheus/rules/arbiter/alerts.yml.
+rule_files:
+  - /etc/prometheus/rules/arbiter/alerts.yml
+
+scrape_configs:
+  # IMPORTANT: the job name MUST be exactly `arbiter-backend`.
+  # ops/observability/prometheus/alerts.yml defines ArbiterBackendDown as
+  #   up{job="arbiter-backend"} == 0
+  # so any other job_name means that alert will never fire.
+  - job_name: arbiter-backend
+    metrics_path: /metrics
+    scheme: https
+    # When METRICS_TOKEN is set, /metrics requires exactly
+    #   Authorization: Bearer <token>
+    # Prefer credentials_file over an inline `credentials:` value so the token
+    # is not committed to version control or exposed in the Prometheus UI/API.
+    # The file must contain only the raw token (no "Bearer " prefix).
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/arbiter_metrics_token
+    static_configs:
+      # Replace with your real targets. Each target becomes an `instance`
+      # label (e.g. api-1.example.com:443); the alert rules group by
+      # `instance`, so keep one target per backend instance.
+      - targets:
+          - api-1.example.com
+          - api-2.example.com

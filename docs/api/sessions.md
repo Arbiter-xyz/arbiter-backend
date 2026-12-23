@@ -86,6 +86,8 @@ On success the response contains the session token and its expiry. `expiresAt` i
 { "token": "…", "expiresAt": 1704110400000 }
 ```
 
+`expiresAt` is epoch milliseconds (a number, `Date.now()`-style).
+
 Errors:
 
 | Status | Cause |
@@ -112,6 +114,8 @@ await fetch(`/payers/...?address=${address}&token=${encodeURIComponent(token)}`,
 ```
 
 A missing, expired, or invalid token results in `401`.
+
+For the metered `POST /oracle` path, send `payerAddress` and `token` in the body or query string; see [`oracle.md`](./oracle.md).
 
 ## Token lifetime
 

@@ -1,14 +1,15 @@
 import { store } from './store.js';
 import { config } from './config.js';
-import { checkRateLimit } from './rateLimit.js';
+import { checkRateLimit, rateLimitKey } from './rateLimit.js';
 import { screenAnswer } from './answerFilter.js';
 import { getPushEligibleWorkerIds, notifyWorker } from './push.js';
-import { getStakeOnChain, touchWorker } from './stellarClient.js';
+import { touchWorker } from './stellarClient.js';
 import { jobLogger, logger } from './logger.js';
 import { isCollusionSuspended } from './collusion.js';
 import { recordWorkerActivity } from './workerAnalytics.js';
 import { syncBadges } from './gamification.js';
 import { trace, context, propagation, SpanKind, SpanStatusCode } from '@opentelemetry/api';
+import { isValidCategory } from './categories.js';
 
 // Live worker registry — inherently process-local because it holds open SSE
 // response objects (see the multi-instance caveat in store.js).
@@ -54,28 +55,6 @@ export function answerChannel(questionId) {
 // this instance. Kept alongside `collectors` so the subscription is torn
 // down at the same moment the collector is.
 const answerSubscriptions = new Map();
-
-/**
- * Subscribe this instance to the answer channel for a question it owns.
- * Called when a collector is created. No-op (and no new failure mode) when
- * the store has no pub/sub support — single-instance deployments keep
- * working exactly as before.
- */
-async function subscribeToAnswers(questionId) {
-  if (typeof store.subscribe !== 'function') return;
-  if (answerSubscriptions.has(questionId)) return;
-  try {
-    const unsubscribe = await store.subscribe(answerChannel(questionId), (payload) => {
-      // Answers arriving over the wire are routed through the same local
-      // path as answers submitted directly to this instance, so quorum
-      // accounting is identical regardless of which instance received them.
-      handleAnswer(payload.questionId, payload.workerId, payload.answer, payload.traceparent);
-    });
-    answerSubscriptions.set(questionId, unsubscribe);
-  } catch (err) {
-    logger.warn({ err, questionId }, 'failed to subscribe to cross-instance answer channel');
-  }
-}
 
 function unsubscribeFromAnswers(questionId) {
   const unsubscribe = answerSubscriptions.get(questionId);
@@ -164,6 +143,7 @@ function handleAnswer(questionId, workerId, answer, traceparent) {
         return false;
       }
       collector.submissions.set(workerId, answer);
+      countSessionAnswer(workerId);
       span.setAttribute('dispatch.answer_accepted', true);
       span.setAttribute('dispatch.submissions', collector.submissions.size);
       if (collector.submissions.size >= collector.quorumSize) {
@@ -286,18 +266,76 @@ function normalizeCategory(category) {
 }
 
 /**
+ * Validate a category against the configured taxonomy. If taxonomy is empty,
+ * any non-empty string is allowed (backward compatible). If configured and
+ * the category is not found, downgrade to 'uncategorized' with a warning log.
+ */
+export async function validateCategory(category) {
+  const normalized = normalizeCategory(category);
+  if (!(await isValidCategory(normalized))) {
+    logger.warn({ category, normalized }, 'unknown category downgraded to uncategorized');
+    return 'uncategorized';
+  }
+  return normalized;
+}
+
+/**
  * Anti-sybil guard #1: rate-limit how many SSE connections a single IP can
  * open per window. Doesn't stop a determined attacker with many IPs, but
  * kills the trivial "open 500 tabs" version of quorum-stuffing.
  */
 export async function checkConnectionRateLimit(ip) {
-  return checkRateLimit(`sse:${ip}`, config.worker.rateLimitMaxConnections, config.worker.rateLimitWindowMs);
+  return checkRateLimit(`sse:${rateLimitKey(ip)}`, config.worker.rateLimitMaxConnections, config.worker.rateLimitWindowMs);
 }
 
 export async function registerWorker(workerId, res, categories = []) {
-  const normalized = categories.map(normalizeCategory);
-  workers.set(workerId, { res, categories: new Set(normalized), connectedAt: Date.now() });
+  const normalized = await Promise.all(categories.map((c) => validateCategory(c)));
+  const connectedAt = Date.now();
+  workers.set(workerId, { res, categories: new Set(normalized), connectedAt });
   await writePresence(workerId, normalized);
+  await startWorkerSession(workerId, connectedAt);
+}
+
+// Answer-velocity bookkeeping for the admin risk score (#122, see
+// workerRisk.js). Lives in the shared store rather than the `workers` Map
+// because the answer lands on whichever instance owns the question's
+// collector, not necessarily the one holding the worker's socket — and the
+// presence record's connectedAt can't be reused, since writePresence()
+// rewrites it on every heartbeat. Purely observational: nothing here feeds
+// isEligible() or routing, and every failure is logged and swallowed so it
+// can never delay or fail a connection or an answer.
+const SESSION_PREFIX = 'worker-session:';
+const SESSION_ANSWERS_PREFIX = 'worker-session-answers:';
+// Bounds a session record left behind by a worker that never reconnects.
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+async function startWorkerSession(workerId, connectedAt) {
+  try {
+    await store.set(SESSION_PREFIX + workerId, { connectedAt }, SESSION_TTL_MS);
+    await store.delete(SESSION_ANSWERS_PREFIX + workerId);
+  } catch (err) {
+    logger.warn({ err, workerId }, 'failed to record worker session start');
+  }
+}
+
+function countSessionAnswer(workerId) {
+  Promise.resolve()
+    .then(() => store.incr(SESSION_ANSWERS_PREFIX + workerId, SESSION_TTL_MS))
+    .catch((err) => logger.warn({ err, workerId }, 'failed to count session answer'));
+}
+
+/**
+ * The worker's most recent SSE session as recorded at connect time:
+ * `{ connectedAt, answers }` (answers accepted since connecting), or null if
+ * none is on record. Reads the shared store, so it's correct whichever
+ * instance the worker is connected to. Still populated after a disconnect
+ * until SESSION_TTL_MS passes or the worker reconnects.
+ */
+export async function getWorkerSession(workerId, readStore = store) {
+  const session = await readStore.get(SESSION_PREFIX + workerId);
+  if (!session || !Number.isFinite(session.connectedAt)) return null;
+  const answers = Number(await readStore.get(SESSION_ANSWERS_PREFIX + workerId)) || 0;
+  return { connectedAt: session.connectedAt, answers };
 }
 
 /**
@@ -555,37 +593,6 @@ export async function broadcast(questionId, questionText, { category, quorumSize
 }
 
 /**
- * Record the on-chain settlement transaction hash against the question's
- * trace. Soroban has no native tracing concept, so the traceparent is carried
- * in the transaction memo (see stellarClient.js) and the resulting hash is
- * attached here as a span attribute — this is what lets an operator walk from
- * a trace ID to the exact on-chain transaction.
- */
-export async function recordSettlement(questionId, txHash, { traceparent } = {}) {
-  const parentCtx = contextFromTraceparent(traceparent);
-  return context.with(parentCtx, async () => {
-    const span = tracer().startSpan('settlement.onchain', {
-      kind: SpanKind.CLIENT,
-      attributes: {
-        'question.id': questionId.toString(),
-        'settlement.tx_hash': txHash,
-      },
-    });
-    try {
-      await touchWorker('settlement', { questionId: questionId.toString(), txHash });
-      span.setStatus({ code: SpanStatusCode.OK });
-      return txHash;
-    } catch (err) {
-      span.recordException(err);
-      span.setStatus({ code: SpanStatusCode.ERROR, message: err.message });
-      throw err;
-    } finally {
-      span.end();
-    }
-  });
-}
-
-/**
  * Register the quorum collector for a question, running inside the question's
  * trace context so the eventual finish() callback (which triggers settlement)
  * stays on the same trace.
@@ -649,6 +656,69 @@ export function getSmoothedOnlineWorkerCount() {
 export function hasOnlineWhitelistedWorker(whitelist) {
   if (!whitelist || whitelist.length === 0) return false;
   return whitelist.some((id) => workers.has(id));
+}
+
+/**
+ * Decides the next action for an escalating quorum based on submission count,
+ * confidence scores, and agreement. Used by dispatchEscalating() to manage
+ * dynamic escalation of quorum size.
+ */
+export function decideEscalation({
+  targetSize,
+  maxQuorum,
+  submissionCount = 0,
+  threshold,
+  singleConfidence = 0,
+  allAgree = false,
+}) {
+  // No submissions yet — wait
+  if (submissionCount === 0) return { action: 'wait' };
+
+  // Single answer at or above threshold — settle early
+  if (submissionCount === 1 && singleConfidence >= threshold) {
+    return { action: 'settle', reason: 'confident-single-answer' };
+  }
+
+  // Single answer below threshold — escalate
+  if (submissionCount === 1 && singleConfidence < threshold) {
+    const newTarget = Math.min(targetSize * 3, maxQuorum);
+    return { action: 'escalate', newTarget };
+  }
+
+  // We have multiple answers
+  if (submissionCount > 1) {
+    // If all agree and we have a full quorum — settle
+    if (allAgree && submissionCount >= targetSize) {
+      return { action: 'settle', reason: 'quorum-agreement' };
+    }
+
+    // If we have a full but split quorum — escalate or settle at max
+    if (submissionCount >= targetSize) {
+      if (targetSize >= maxQuorum) {
+        return { action: 'settle', reason: 'max-quorum' };
+      }
+      const newTarget = Math.min(targetSize * 2, maxQuorum);
+      return { action: 'escalate', newTarget };
+    }
+
+    // Partial quorum — wait
+    return { action: 'wait' };
+  }
+
+  return { action: 'wait' };
+}
+
+/**
+ * Calculates confidence for a single answer from an established worker based
+ * on their match ratio, using Laplace smoothing. Unestablished workers always
+ * return 0 confidence.
+ */
+export function singleAnswerConfidence(reputation, minAnswersBeforeReputationGate) {
+  const { matched = 0, total = 0 } = reputation || {};
+  // Unestablished: no history, no confidence
+  if (total === 0) return 0;
+  // Laplace smoothing: add 1 to both numerator and denominator
+  return (matched + 1) / (total + 1);
 }
 
 /** The SSE `suggestion` frame body. Deliberately unverified: it is a

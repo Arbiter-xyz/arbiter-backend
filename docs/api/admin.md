@@ -68,7 +68,10 @@ top-level keys its handler returns.
   the full index size, `transactions` the requested page of
   `{ questionId, ...job }` rows.
 
-Lists recent transactions via `listTransactions({ limit, offset })`.
+Lists recent transactions, newest first, via `listTransactions()`. With the
+Postgres store (`DATABASE_URL`) filters run as one indexed SQL query over every
+live job; with Redis or the in-memory store a filtered request scans the
+bounded job-id index (the most recent 5,000 jobs) in memory.
 
 ---
 
@@ -80,7 +83,30 @@ Lists recent transactions via `listTransactions({ limit, offset })`.
 - **Response:** `{ workers: Worker[] }` — each row carries `workerId`,
   `totalAnswers`, `matched`, `matchRatio`, `established`, `stake`, `owed`.
 
-Lists registered workers.
+Lists registered workers. Pagination via `limit`/`offset` query params (see above).
+
+---
+
+### `GET /admin/workers/:address/risk`
+
+- **Auth:** `requireAdmin` (`503` when no admin token is configured, `401` on a
+  missing/wrong token)
+- **Mutating:** No
+- **Path params:** `address` — worker id (normally a Stellar address)
+- **Response:** `{ workerId, score, level, flagged, confidence, signals,
+  informationalOnly: true, computedAt }`; `404` if the backend has no recorded
+  outcome or session for the worker.
+
+Informational risk score (0–100) for the manual review queue, combining match
+ratio vs consensus, on-chain stake vs `WORKER_MIN_STAKE_STROOPS`, and answers
+per hour in the worker's current SSE session. `level` is `low` / `medium`
+(≥ 40) / `high` (≥ 70) / `insufficient_data`. A signal without a meaningful
+sample (fewer answers than the reputation gate, stake gate disabled, session
+under 10 minutes) is reported with `risk: null` and left out of the score;
+`confidence` is the share of signal weight that was scorable, and a worker is
+only `flagged` when it is `high` **and** `confidence ≥ 0.5`, so a new worker
+cannot be flagged on velocity alone. The score never affects dispatch
+eligibility. Backed by [`src/workerRisk.js`](../../src/workerRisk.js).
 
 ---
 
@@ -92,7 +118,7 @@ Lists registered workers.
 - **Response:** `{ payers: Payer[] }` — each row carries `payerAddress`,
   `totalTracked`, `totalSpend`, `settled`, `successRate`, `loyaltyTier`.
 
-Lists registered payers.
+Lists registered payers. Pagination via `limit`/`offset` query params (see above).
 
 ---
 
@@ -147,7 +173,7 @@ Sums the platform's fee cut across every settled+resolved job.
 - **Response:** `{ referrers: ReferrerSummary[] }` — each row carries
   `referrer`, `code`, `uses`, `totalReferees` and the referral counts.
 
-Lists referral relationships.
+Lists referrers.
 
 ---
 
@@ -159,7 +185,8 @@ Lists referral relationships.
 - **Response:** `{ workers: ReferralEarning[] }` — per-worker rows with
   `worker`, `referredPayers`, `earnedStroops`, `earned` and their `referrals`.
 
-Lists referral earnings.
+Lists informational referral credit per worker for the payers they brought in.
+Bookkeeping only — nothing here is paid out.
 
 ---
 
@@ -274,10 +301,10 @@ should not be used in production.
 
 | Method | Path | Mutating | Description |
 | --- | --- | --- | --- |
-| `POST` | `/admin/faults` | **Yes** | Arms a fault (body describes the fault to inject). |
-| `GET` | `/admin/faults` | No | Lists currently armed faults. |
-| `DELETE` | `/admin/faults/:id` | **Yes** | Disarms a single fault by id. |
-| `DELETE` | `/admin/faults` | **Yes** | Disarms all faults. |
+| `GET` | `/admin/faults` | No | Lists currently armed faults (`{ faults: [...] }`). |
+| `POST` | `/admin/faults` | **Yes** | Arms a fault (body describes the fault to inject; returns `201` with `{ fault }`). |
+| `DELETE` | `/admin/faults/:id` | **Yes** | Disarms a single fault by id (`204` if removed, `404` if not found). |
+| `DELETE` | `/admin/faults` | **Yes** | Disarms all faults (`204`). |
 
 All fault-injection routes share the same auth model as the rest of `/admin`
 (`503` when `ADMIN_TOKEN` is unset, `401` unauthorized, `403` forbidden).
@@ -290,3 +317,5 @@ All fault-injection routes share the same auth model as the rest of `/admin`
   token/role/TOTP checks.
 - [`src/maintenanceWindows.js`](../../src/maintenanceWindows.js) — maintenance
   window storage and scheduling.
+- [Collusion review runbook](../runbooks/collusion-review.md) — how operators
+  triage and clear flagged pairs.
