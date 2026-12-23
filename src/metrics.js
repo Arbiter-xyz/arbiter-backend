@@ -11,8 +11,9 @@ import client from 'prom-client';
  * healthProbes.js and are started from server.js.
  *
  * Every alert in alerts.yml is written against a metric defined here — if you
- * rename one, `promtool test rules` in CI (ops/observability/prometheus/
- * alerts.test.yml) is what catches the rule silently going dead.
+ * rename one, `test/metricsAlertsContract.test.js` is what catches the rule
+ * silently going dead (promtool test rules cannot, because its input series
+ * are hand-written in alerts.test.yml).
  */
 
 export const registry = new client.Registry();
@@ -218,46 +219,10 @@ export const autoWithdrawIndexSize = new client.Gauge({
 // alert on "> 0" has a series to evaluate from the first scrape instead of
 // relying on absent() gymnastics.
 export const RECOVERY_REASONS = ['orphaned', 'stale_inflight', 'failed_settlement', 'inconsistent'];
-for (const reason of RECOVERY_REASONS) recoveryActionable.set({ reason }, 0);
-
-/** Routes that hold a connection open indefinitely (SSE). Their "latency"
- * is the session length, which would swamp the latency histogram. */
-const STREAMING_ROUTE = /\/stream$|\/events$/;
-
-/** Express middleware recording one counter increment and one latency
- * observation per request. Uses the matched route pattern (e.g.
- * `/oracle/:jobId`), never the raw path, so label cardinality stays bounded
- * no matter what ids clients send; anything that matched no route is
- * `unmatched`. */
-export function metricsMiddleware(req, res, next) {
-  const start = process.hrtime.bigint();
-  res.on('finish', () => {
-    const route = req.route ? `${req.baseUrl || ''}${req.route.path}` : 'unmatched';
-    httpRequestsTotal.inc({ method: req.method, route, status: String(res.statusCode) });
-    if (!STREAMING_ROUTE.test(route)) {
-      const seconds = Number(process.hrtime.bigint() - start) / 1e9;
-      httpRequestDuration.observe({ method: req.method, route }, seconds);
-    }
-  });
-  next();
-}
-
-/** GET /metrics. When `token` is set, requires `Authorization: Bearer
- * <token>` (Prometheus sends it via `authorization.credentials_file`); when
- * unset, the endpoint is open, which is the conventional default for a
- * scrape target that sits on a private network. */
-export function metricsHandler({ token = '' } = {}) {
-  return async (req, res) => {
-    if (token) {
-      const auth = req.headers.authorization || '';
-      if (auth !== `Bearer ${token}`) {
-        res.status(401).json({ error: 'unauthorized' });
-        return;
-      }
-    }
-    res.set('Content-Type', registry.contentType);
-    res.end(await registry.metrics());
-  };
+for (const reason of RECOVERY_REASONS) {
+  recoveryActionable.set({ reason }, 0);
+  recoveryRefundsTotal.inc({ reason, result: 'ok' }, 0);
+  recoverySweepFailuresTotal.inc({ reason }, 0);
 }
 
 /** Records an admin-signed contract call's outcome. */

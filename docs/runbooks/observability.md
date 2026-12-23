@@ -1,113 +1,247 @@
 # Observability Runbook
 
-This runbook covers Prometheus/Alertmanager alerts for `arbiter-backend`.
+What to do when one of the Prometheus alerts in `ops/observability/prometheus/alerts.yml` fires. Each section below is linked from the alert's `runbook_url` annotation.
+
+General first steps for any alert:
+
+- Check `GET /health` for the current process status and dependency fields.
+- Check the alert's metric in Prometheus (or `curl -s localhost:9090/metrics | grep <metric>` on the instance).
+- Check recent logs for the service (`docker logs` / your log aggregator) around the alert's `for:` window.
+
+---
 
 ## ArbiterBackendDown
 
-The backend is not answering Prometheus scrapes.
+**Metric:** `arbiter_up` (or the scrape target's `up` series) — the backend process is not being scraped or is not responding.
 
-- Check process/container health and recent deploys.
-- Check `/metrics` and `/health` endpoints.
-- Verify network/firewall and Prometheus target config.
+**User impact:** All API traffic fails; clients see connection errors or 5xx.
+
+**Diagnose:**
+1. `curl -sS http://<host>:<port>/health` — confirm the process is reachable and inspect the JSON status.
+2. Check the process/container state (`docker ps`, `systemctl status arbiter-backend`, or your orchestrator) and recent crash logs.
+3. Check Prometheus target health for the `arbiter-backend` job (Targets page) to distinguish a scrape/network issue from a dead process.
+
+**Mitigation:** Restart the service if it crashed. If the host is unreachable, fail over per `docs/runbooks/disaster-recovery.md`.
+
+**Escalate:** If the process will not stay up after a restart, or if the failure is host/network-wide.
+
+---
 
 ## ArbiterHighErrorRate
 
-More than 5% of requests are returning 5xx.
+**Metric:** `arbiter_http_requests_total` (5xx ratio over total requests).
 
-- Check logs for error spikes and recent deploys.
-- Inspect failing routes and dependency health.
-- Roll back or mitigate the triggering change.
+**User impact:** A growing share of API requests are failing; clients see 5xx responses.
+
+**Diagnose:**
+1. `GET /health` — check dependency fields (store, chain RPC) for degraded status.
+2. Inspect recent error logs for the dominant error message/route.
+3. Break down `arbiter_http_requests_total` by route/status in Prometheus to find the failing endpoint.
+
+**Mitigation:** If a single dependency is failing, follow the matching dependency alert section below. If a bad deploy is suspected, roll back.
+
+**Escalate:** If the error rate stays elevated after dependency checks and no obvious bad deploy is found.
+
+---
 
 ## ArbiterHighLatency
 
-p95 request latency is above 2s.
+**Metric:** `arbiter_http_request_duration_seconds` (p95/p99 latency).
 
-- Check DB/Redis/Soroban RPC latency.
-- Check instance CPU/memory saturation and recent traffic.
-- Identify slow routes from metrics/logs.
+**User impact:** Requests are slow; clients may time out.
+
+**Diagnose:**
+1. `GET /health` — check store and chain RPC latency/status fields.
+2. Check Prometheus for which route dominates the latency histogram.
+3. Check for slow queries or a saturated store/chain RPC in logs.
+
+**Mitigation:** If the store or chain RPC is slow, follow `ArbiterStoreDown` / `ArbiterChainRpcDown`. Otherwise scale or shed load.
+
+**Escalate:** If latency remains high with healthy dependencies.
+
+---
 
 ## ArbiterStoreDown
 
-Backend cannot reach Redis.
+**Metric:** `arbiter_store_up` (store connectivity/health).
 
-- Verify Redis availability and credentials/network.
-- Check `REDIS_URL` and Redis service health.
-- Restore Redis; confirm `arbiter_store_up` returns to 1.
+**User impact:** Reads/writes fail; the API cannot persist or load state.
+
+**Diagnose:**
+1. `GET /health` — inspect the store field.
+2. Check store process/connection logs for connection refused, auth, or disk errors.
+3. Verify network reachability from the backend host to the store.
+
+**Mitigation:** Restore the store (restart, fix credentials/network). If data loss is possible, follow `docs/runbooks/disaster-recovery.md`.
+
+**Escalate:** If the store cannot be restored or data integrity is in question.
+
+---
 
 ## ArbiterStoreNotDurable
 
-Backend is running on in-memory store fallback.
+**Metric:** `arbiter_store_durable` (store durability/fsync mode).
 
-- Ensure Redis is configured and reachable at boot.
-- Restart after Redis is healthy to restore durable state.
+**User impact:** Writes may be acknowledged but not durable; risk of data loss on crash.
+
+**Diagnose:**
+1. `GET /health` — inspect the store durability field.
+2. Check store configuration/logs for a fallback to non-durable mode (e.g. missing disk, read-only volume).
+3. Verify disk space and mount health on the store host.
+
+**Mitigation:** Fix the underlying disk/mount/config issue and restart the store in durable mode.
+
+**Escalate:** If durability cannot be restored without downtime or data loss.
+
+---
 
 ## ArbiterChainRpcDown
 
-Backend cannot reach Soroban RPC.
+**Metric:** `arbiter_chain_rpc_up` (chain RPC reachability).
 
-- Check RPC provider status and `SOROBAN_RPC_URL`.
-- Verify network egress/DNS.
-- Fail over to a healthy RPC endpoint.
+**User impact:** On-chain reads/writes fail; settlement and chain-dependent features degrade.
+
+**Diagnose:**
+1. `GET /health` — inspect the chain RPC field.
+2. Check RPC endpoint reachability and credentials from the backend host.
+3. Check logs for RPC errors (timeouts, rate limits, auth).
+
+**Mitigation:** Fail over to a backup RPC endpoint or restore connectivity.
+
+**Escalate:** If no healthy RPC endpoint is available.
+
+---
 
 ## ArbiterChainLedgerStalled
 
-RPC answers but latest ledger is not advancing.
+**Metric:** `arbiter_chain_ledger_height` (ledger/block height progress).
 
-- Check upstream RPC/provider status.
-- Compare against public network ledger progress.
-- Switch RPC endpoint if stalled.
+**User impact:** The backend is not observing new chain state; settlements and confirmations stall.
+
+**Diagnose:**
+1. `GET /health` — inspect chain height/ledger fields.
+2. Compare the backend's observed height with the RPC's current height.
+3. Check logs for RPC errors or a stuck indexer/worker.
+
+**Mitigation:** Restart the chain worker/indexer; if the RPC is behind, follow `ArbiterChainRpcDown`.
+
+**Escalate:** If the ledger remains stalled with a healthy RPC.
+
+---
 
 ## ArbiterAdminCallFailures
 
-On-chain admin calls (`resolve`/`refund`/`charge`/`touch`) are failing.
+**Metric:** `arbiter_admin_calls_total` (failed admin calls).
 
-- Inspect logs for contract/RPC errors.
-- Check signer balance/sequence and contract state.
-- Retry or intervene per settlement runbook.
+**User impact:** Admin operations (config, sweeps, manual actions) are failing.
+
+**Diagnose:**
+1. Check admin route logs for the failing call and error.
+2. `GET /health` — confirm dependencies the admin call relies on.
+3. Check auth/permission errors in logs.
+
+**Mitigation:** Fix the underlying dependency or credentials; retry the admin action.
+
+**Escalate:** If admin calls fail due to an unknown internal error.
+
+---
 
 ## ArbiterSettlementFellBackToTimeout
 
-A paid question could not be resolved or refunded; payer waits on timeout.
+**Metric:** `arbiter_settlement_fallbacks_total` (settlement timeout fallbacks).
 
-- Inspect the affected job/question IDs in logs/metrics.
-- Check on-chain contract state and admin key.
-- Follow recovery procedures; avoid double-settlement.
+**User impact:** Settlements are timing out and falling back, delaying finality.
+
+**Diagnose:**
+1. Check settlement logs for timeout errors and the affected settlement IDs.
+2. `GET /health` — inspect chain RPC status.
+3. Check chain RPC latency/errors in Prometheus.
+
+**Mitigation:** Restore chain RPC health (`ArbiterChainRpcDown`); retry affected settlements.
+
+**Escalate:** If fallbacks continue with a healthy RPC.
+
+---
 
 ## ArbiterQuestionsStuckInFlight
 
-A paid question has been in flight too long.
+**Metric:** `arbiter_questions_in_flight` (in-flight question count/age).
 
-- Check worker availability/dispatch and job state.
-- Inspect logs for stuck settlement/recovery paths.
-- Run recovery sweep dry-run, then live if appropriate.
+**User impact:** Questions are not completing; users wait indefinitely.
+
+**Diagnose:**
+1. Check question worker logs for stuck/retrying jobs.
+2. `GET /health` — inspect worker/dependency fields.
+3. Inspect the store for in-flight question records and their timestamps.
+
+**Mitigation:** Restart the question worker; clear or retry stuck records if safe.
+
+**Escalate:** If questions remain stuck after a worker restart.
+
+---
 
 ## ArbiterEscrowStranded
 
-Paid questions are stranded in escrow and recovery is not refunding.
+**Metric:** `arbiter_escrow_stranded_total` (escrowed funds stranded).
 
-- Check recovery sweep logs and scheduler.
-- Run `POST /admin/recovery/sweep?dryRun=true` then confirm live sweep.
-- Verify on-chain pending questions and refund outcomes.
+**User impact:** User funds are held in escrow without a path to release/refund.
+
+**Diagnose:**
+1. Identify the stranded escrow IDs from logs/metrics.
+2. `GET /health` — confirm chain RPC and store health.
+3. Review the escrow state in the store.
+
+**Mitigation:** Follow `docs/runbooks/disaster-recovery.md` and use `scripts/dr-sweep.js` to reconcile stranded escrow rather than handling manually.
+
+**Escalate:** If `scripts/dr-sweep.js` cannot reconcile the stranded escrow.
+
+---
 
 ## ArbiterEscrowInconsistent
 
-Local state says settled but chain shows Pending.
+**Metric:** `arbiter_escrow_inconsistent_total` (store vs chain escrow mismatch).
 
-- Do not auto-refund blindly.
-- Inspect local job state vs on-chain question state.
-- Manually reconcile and document before taking action.
+**User impact:** Escrow state disagrees between store and chain; releases/refunds may fail or double-apply.
+
+**Diagnose:**
+1. Identify mismatched escrow IDs from logs/metrics.
+2. `GET /health` — confirm chain RPC and store health.
+3. Compare store escrow records with on-chain state.
+
+**Mitigation:** Follow `docs/runbooks/disaster-recovery.md` and run `scripts/dr-sweep.js` to reconcile store and chain state.
+
+**Escalate:** If reconciliation via `scripts/dr-sweep.js` does not resolve the mismatch.
+
+---
+
 ## ArbiterRecoverySweepFailing
 
-The recovery sweep cannot scan the chain.
+**Metric:** `arbiter_recovery_sweep_failures_total` (recovery sweep failures).
 
-- Check Soroban RPC health and recovery sweep logs.
-- Verify the sweep is scheduled and not blocked by another run.
-- Manually investigate stranded escrow if refunds are not progressing.
+**User impact:** Automated recovery/reconciliation is not completing; inconsistencies may accumulate.
+
+**Diagnose:**
+1. Check recovery sweep logs for the failure reason.
+2. `GET /health` — confirm store and chain RPC health.
+3. Run `scripts/dr-sweep.js` manually to reproduce and inspect the error.
+
+**Mitigation:** Fix the underlying dependency; re-run `scripts/dr-sweep.js` per `docs/runbooks/disaster-recovery.md`.
+
+**Escalate:** If the sweep keeps failing after dependency fixes.
+
+---
 
 ## ArbiterClaudeBudgetNearlyExhausted
 
-The fleet-wide Claude budget is nearly exhausted.
+**Metric:** `arbiter_claude_budget_remaining` (remaining Claude API budget).
 
-- Check `CLAUDE_FLEET_BUDGET_CENTS` and `CLAUDE_FLEET_WINDOW_MS`.
-- Check shared budget counter usage and the current rolling window.
-- Expect canned sandbox responses and Instant-tier refunds once the budget reaches zero.
+**User impact:** Claude-backed features will start failing once the budget is exhausted.
+
+**Diagnose:**
+1. Check the budget metric in Prometheus for the remaining amount and burn rate.
+2. Check logs for recent Claude API usage spikes or errors.
+3. Confirm the configured budget/limit in the service config.
+
+**Mitigation:** Top up or raise the budget, or throttle Claude-backed features until the budget is replenished.
+
+**Escalate:** If the budget is exhausted or burn rate is unexpectedly high.
