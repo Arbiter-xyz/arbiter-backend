@@ -19,6 +19,17 @@ function withWebhook(url, fn) {
   }
 }
 
+function withCooldown(ms, fn) {
+  const original = config.alerting?.alertCooldownMs;
+  if (!config.alerting) config.alerting = {};
+  config.alerting.alertCooldownMs = ms;
+  try {
+    return fn();
+  } finally {
+    config.alerting.alertCooldownMs = original;
+  }
+}
+
 function captureFetch() {
   const calls = [];
   const original = globalThis.fetch;
@@ -57,6 +68,36 @@ test('raiseAlert posts a payload when configured', async () => {
     assert.equal(body.key, 'k');
     assert.equal(body.summary, 'summary');
     assert.deepEqual(body.details, { a: 1 });
+  } finally {
+    cap.restore();
+  }
+});
+
+test('raiseAlert throttles repeat alerts within the cooldown window', async () => {
+  const cap = captureFetch();
+  try {
+    await withWebhook('https://example.test/hook', async () => {
+      await withCooldown(60_000, async () => {
+        const key = `throttle-${Date.now()}-${Math.random()}`;
+
+        // First alert inside the cooldown is delivered.
+        await raiseAlert(key, 'first', { n: 1 });
+        assert.equal(cap.calls.length, 1);
+
+        // Second alert with the same key inside the cooldown is suppressed.
+        await raiseAlert(key, 'second', { n: 2 });
+        assert.equal(cap.calls.length, 1);
+
+        // After the cooldown elapses, the next alert is delivered and reports
+        // the number of alerts suppressed while it was throttled.
+        await withCooldown(0, async () => {
+          await raiseAlert(key, 'third', { n: 3 });
+        });
+        assert.equal(cap.calls.length, 2);
+        const body = JSON.parse(cap.calls[1].opts.body);
+        assert.equal(body.suppressedAlerts, 1);
+      });
+    });
   } finally {
     cap.restore();
   }

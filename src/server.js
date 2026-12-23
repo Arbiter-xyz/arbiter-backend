@@ -1586,6 +1586,12 @@ app.get('/admin/referral-earnings', requireAdmin, async (req, res) => {
   res.json({ workers: await listReferralEarnings() });
 });
 
+// Payment reversals recorded by billing (issue #654): chargebacks and other
+// reversals are invisible to operators without this read-only listing.
+app.get('/admin/reversals', requireAdmin, async (req, res) => {
+  res.json({ reversals: await listPaymentReversals() });
+});
+
 // Where admin reads are coming from (replica or primary) and the replica's
 // lag, so the console can flag possibly-stale numbers (#92).
 app.get('/admin/read-replica', requireAdmin, async (req, res) => {

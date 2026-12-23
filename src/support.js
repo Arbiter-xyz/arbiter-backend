@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { verifySession } from './workerAuth.js';
 import { getPayerQuestionIds } from './payerIndex.js';
 import { getJob } from './jobs.js';
-import { appendAuditLog } from './auditLog.js';
+import { appendAuditLog, listAuditLog } from './auditLog.js';
 
 /**
  * In-app support chat widget backend (#133).
@@ -206,10 +206,47 @@ export async function respondToTicket(ticketId, message, { adminId, close = fals
   return ticket;
 }
 
-export function _resetSupportForTesting() {
-  memory.tickets.clear();
-  memory.open.clear();
-  memory.createTimestamps.clear();
+/**
+ * Records a state-changing admin action in the audit log (#638).
+ *
+ * Every non-GET /admin/* route calls this after the mutation succeeds so
+ * admin actions (maintenance windows, collusion clears, recovery sweeps,
+ * provisioning, etc.) are captured alongside support-ticket events. Failures
+ * are swallowed so audit logging never breaks the admin request itself.
+ */
+export async function auditAdmin(req, action, details = {}) {
+  const actor = req?.admin?.address || req?.adminAddress || req?.user?.address || 'admin';
+  const role = req?.admin?.role || req?.adminRole || 'admin';
+  const ip = req?.ip || req?.headers?.['x-forwarded-for'] || null;
+  await appendAuditLog({
+    actor,
+    role,
+    action,
+    details,
+    ip,
+    at: nowIso(),
+  }).catch(() => {});
+}
+
+/**
+ * Lists audit-log entries newest-first with pagination (#638). Admin-gated at
+ * the route layer (read-only admin roles allowed).
+ */
+export async function listAdminAuditLog({ limit = 50, offset = 0 } = {}) {
+  const safeLimit = Math.max(1, Math.min(Number(limit) || 50, 200));
+  const safeOffset = Math.max(0, Number(offset) || 0);
+  const entries = await listAuditLog().catch(() => []);
+  const sorted = [...entries].sort((a, b) => {
+    const atA = a?.at || a?.timestamp || '';
+    const atB = b?.at || b?.timestamp || '';
+    return String(atB).localeCompare(String(atA));
+  });
+  return {
+    entries: sorted.slice(safeOffset, safeOffset + safeLimit),
+    total: sorted.length,
+    limit: safeLimit,
+    offset: safeOffset,
+  };
 }
 
 export { TICKET_STATUSES, TICKETS_KEY, TICKET_KEY, OPEN_TICKETS_KEY };

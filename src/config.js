@@ -484,11 +484,6 @@ export const config = Object.freeze({
   // shared fake Redis without colliding with a real deployment.
   quorum: Object.freeze({
     channelPrefix: process.env.QUORUM_CHANNEL_PREFIX || 'quorum:answers:',
-    // How long an owning instance waits for a cross-instance answer before
-    // treating the question as orphaned and letting the existing TTL/timeout
-    // path refund it. Bounded by pendingQuestionTtlMs so a dead dispatcher
-    // can never hold a question open longer than the normal pending TTL.
-    answerTimeoutMs: num(process.env.QUORUM_ANSWER_TIMEOUT_MS, 30_000),
   }),
 
   // Comma-separated list of allowed CORS origins, e.g.
