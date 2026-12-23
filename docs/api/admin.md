@@ -43,27 +43,10 @@ unless otherwise noted.
 
 ## Common query parameters
 
-Most listing routes accept the same pagination parameters:
-
-| Parameter | Type | Default | Clamp | Notes |
-| --- | --- | --- | --- |
-| `limit` | integer | `50` | max `200` | Values `<= 0` or non-numeric fall back to the default. |
-| `offset` | integer | `0` | — | Negative values are treated as `0`. |
-
-`/admin/collusion` uses different bounds: `limit` defaults to `100` and is
-capped at `500`.
-
-Listing responses share the shape:
-
-```json
-{
-  "items": [ /* ... */ ],
-  "limit": 50,
-  "offset": 0
-}
-```
-
-(Some routes return the array directly; the exact shape is noted per route.)
+Pagination is route-specific (see each route). Where `limit`/`offset` are
+supported, handlers clamp `limit` with `Math.min(Number(limit) || <default>, <max>)`
+and use `Number(offset) || 0` (no negative clamp and no `limit`/`offset` echo in
+responses unless noted).
 
 ---
 
@@ -91,9 +74,9 @@ bounded job-id index (the most recent 5,000 jobs) in memory.
 - **Auth:** `requireAdmin`
 - **Mutating:** No
 - **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: Worker[], limit, offset }`
+- **Response:** `{ workers: Worker[] }`
 
-Lists registered workers.
+Lists registered workers. Pagination via `limit`/`offset` query params (see above).
 
 ---
 
@@ -125,9 +108,9 @@ eligibility. Backed by [`src/workerRisk.js`](../../src/workerRisk.js).
 - **Auth:** `requireAdmin`
 - **Mutating:** No
 - **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: Payer[], limit, offset }`
+- **Response:** `{ payers: Payer[] }`
 
-Lists registered payers.
+Lists registered payers. Pagination via `limit`/`offset` query params (see above).
 
 ---
 
@@ -144,10 +127,8 @@ Lists registered payers.
 
 - **Auth:** `requireAdmin`
 - **Mutating:** No
-- **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: FeeRecord[], limit, offset }`
-
-Lists collected fee records.
+- **Query:** none
+- **Response:** Fee revenue object from `getFeeRevenue()`.
 
 ---
 
@@ -155,10 +136,10 @@ Lists collected fee records.
 
 - **Auth:** `requireAdmin`
 - **Mutating:** No
-- **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: Payout[], limit, offset }`
+- **Query:** none
+- **Response:** `{ payouts: Payout[] }` (array form; non-array results are wrapped as `{ payouts: result?.payouts || [] }`)
 
-Lists payout records.
+Lists anchor payout records.
 
 ---
 
@@ -166,10 +147,10 @@ Lists payout records.
 
 - **Auth:** `requireAdmin`
 - **Mutating:** No
-- **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: KycRecord[], limit, offset }`
+- **Query:** none
+- **Response:** `{ customers: KycRecord[] }` (array form; non-array results are wrapped as `{ customers: result?.kyc || result?.customers || [] }`)
 
-Lists KYC submissions.
+Lists anchor KYC records.
 
 ---
 
@@ -177,10 +158,10 @@ Lists KYC submissions.
 
 - **Auth:** `requireAdmin`
 - **Mutating:** No
-- **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: Referral[], limit, offset }`
+- **Query:** none
+- **Response:** `{ referrers: Referral[] }`
 
-Lists referral relationships.
+Lists referrers.
 
 ---
 
@@ -188,10 +169,11 @@ Lists referral relationships.
 
 - **Auth:** `requireAdmin`
 - **Mutating:** No
-- **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: ReferralEarning[], limit, offset }`
+- **Query:** none
+- **Response:** `{ workers: WorkerReferralEarning[] }`
 
-Lists referral earnings.
+Lists informational referral credit per worker for the payers they brought in.
+Bookkeeping only — nothing here is paid out.
 
 ---
 
@@ -200,7 +182,9 @@ Lists referral earnings.
 - **Auth:** `requireAdmin`
 - **Mutating:** No
 - **Query:** none
-- **Response:** `{ status, lagSeconds, ... }` — read-replica health snapshot.
+- **Response:** Read-replica status object from `getReadReplicaStatus()` (e.g. status/lag fields).
+
+Where admin reads are coming from (replica or primary) and the replica's lag.
 
 ---
 
@@ -208,11 +192,10 @@ Lists referral earnings.
 
 - **Auth:** `requireAdmin`
 - **Mutating:** No
-- **Query:** `limit` (default `100`, max `500`), `offset` (default `0`)
-- **Response:** `{ items: CollusionFlag[], limit, offset }`
+- **Query:** `limit` (default `100`, max `500`); `offset` is not read by this route.
+- **Response:** `{ pairs: CollusionFlag[] }`
 
-Lists collusion flags. Note the different pagination bounds from the other
-listing routes. See the
+Lists collusion flags. Flags are leads for review, not verdicts. See the
 [collusion review runbook](../runbooks/collusion-review.md) for how to triage
 and clear flagged pairs.
 
@@ -224,7 +207,7 @@ and clear flagged pairs.
 - **Mutating:** No
 - **Path params:** `workerId` — worker identifier
 - **Query:** none
-- **Response:** `{ workerId, flags: CollusionFlag[], ... }`
+- **Response:** Collusion report object for the worker from `getWorkerCollusionReport()`.
 
 Returns collusion details for a single worker.
 
@@ -235,7 +218,7 @@ Returns collusion details for a single worker.
 - **Auth:** `requireAdmin`
 - **Mutating:** No
 - **Query:** none
-- **Response:** `{ items: MaintenanceWindow[] }`
+- **Response:** `{ windows: MaintenanceWindow[] }`
 
 Lists scheduled maintenance windows. Backed by
 [`src/maintenanceWindows.js`](../../src/maintenanceWindows.js).
@@ -252,7 +235,7 @@ Lists scheduled maintenance windows. Backed by
   (`2026-01-01`, read as UTC midnight). A date-time without an offset is
   rejected with `400`, since it would otherwise be read in the server's
   local timezone.
-- **Response:** `{ window: MaintenanceWindow }` (the created window)
+- **Response:** `201` with the created `MaintenanceWindow` object (not wrapped).
 
 Schedules a new maintenance window. Backed by
 [`src/maintenanceWindows.js`](../../src/maintenanceWindows.js).
@@ -264,7 +247,7 @@ Schedules a new maintenance window. Backed by
 - **Auth:** `requireAdmin`
 - **Mutating:** **Yes** — removes a maintenance window.
 - **Path params:** `id` — maintenance window identifier
-- **Response:** `{ deleted: true }` on success; `404` if not found.
+- **Response:** `{ ok: true }` on success; `404` with `{ error }` if not found.
 
 ---
 
@@ -272,11 +255,12 @@ Schedules a new maintenance window. Backed by
 
 - **Auth:** `requireAdmin`
 - **Mutating:** **Yes** — clears collusion flags.
-- **Body:** `{ workerId? }` — when omitted, clears all flags.
-- **Response:** `{ cleared: number }`
+- **Body:** `{ workers: [workerA, workerB], note? }` — exactly two worker ids.
+- **Response:** the cleared flag record object (the value returned by `clearPairFlag()`); `404` with `{ error }` if no flag exists for the pair.
 
-See the [collusion review runbook](../runbooks/collusion-review.md) for the
-review procedure and decision checklist.
+Clears a reviewed pair's routing suspension. Only a strictly worse score
+re-suspends afterwards. See the [collusion review runbook](../runbooks/collusion-review.md)
+for the review procedure and decision checklist.
 
 ---
 
@@ -295,7 +279,7 @@ review procedure and decision checklist.
   `confirm=live` flag (query or JSON body). If `dryRun` is false/absent and
   `confirm=live` is not supplied, the route returns `400 Bad Request` without
   sweeping.
-- **Response:** `{ swept: number, dryRun: boolean, ... }`
+- **Response:** recovery sweep report object from `runRecoverySweep()` (includes sweep details); `409` if another sweep is already running.
 - **Errors:** `400 Bad Request` for an unrecognised `dryRun` value, a
   misspelled key, or a live sweep without `confirm=live`.
 
@@ -313,10 +297,10 @@ should not be used in production.
 
 | Method | Path | Mutating | Description |
 | --- | --- | --- | --- |
-| `POST` | `/admin/faults` | **Yes** | Arms a fault (body describes the fault to inject). |
-| `GET` | `/admin/faults` | No | Lists currently armed faults. |
-| `DELETE` | `/admin/faults/:id` | **Yes** | Disarms a single fault by id. |
-| `DELETE` | `/admin/faults` | **Yes** | Disarms all faults. |
+| `GET` | `/admin/faults` | No | Lists currently armed faults (`{ faults: [...] }`). |
+| `POST` | `/admin/faults` | **Yes** | Arms a fault (body describes the fault to inject; returns `201` with `{ fault }`). |
+| `DELETE` | `/admin/faults/:id` | **Yes** | Disarms a single fault by id (`204` if removed, `404` if not found). |
+| `DELETE` | `/admin/faults` | **Yes** | Disarms all faults (`204`). |
 
 All fault-injection routes share the same auth model as the rest of `/admin`
 (`503` when `ADMIN_TOKEN` is unset, `401` unauthorized, `403` forbidden).

@@ -114,6 +114,17 @@ describe('CORS and input validation', () => {
     });
     assert.equal(res.status, 400);
   });
+
+  test('a blank or whitespace-only answer is rejected with 400', async () => {
+    for (const answer of ['', '   ', '\n\t', '\u200B']) {
+      const res = await fetch(`${base}/app/answer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ questionId: 'q1', workerId: 'w1', answer }),
+      });
+      assert.equal(res.status, 400);
+    }
+  });
 });
 
 describe('push notification routes', () => {
