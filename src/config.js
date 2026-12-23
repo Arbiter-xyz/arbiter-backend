@@ -33,6 +33,14 @@ export function positiveInt(name, fallback) {
   return n;
 }
 
+export function normalizedChoice(name, value, fallback, choices) {
+  const normalized = value === undefined || value === '' ? fallback : String(value).trim().toLowerCase();
+  if (!choices.includes(normalized)) {
+    throw new Error(`${name} must be one of ${choices.join(', ')}, got ${JSON.stringify(value)}`);
+  }
+  return normalized;
+}
+
 /**
  * Parse an env var as a BigInt, accepting only non-negative integers
  * (`/^\d+$/`). Unset/empty falls back; anything else throws an Error naming
@@ -46,27 +54,6 @@ export function bigIntEnv(name, fallback = 0n) {
     throw new Error(`${name} must be a non-negative integer, got ${JSON.stringify(raw)}`);
   }
   return BigInt(raw);
-}
-
-function parseAdminCredentials(raw) {
-  // ADMIN_CREDENTIALS is a comma-separated list of `role:hash` pairs, where
-  // `hash` is apiKeyAuth.js's hashApiKey() output for the operator's secret.
-  // Example: ADMIN_CREDENTIALS="readonly:<sha256hex>,full:<sha256hex>"
-  if (!raw) return [];
-  return raw
-    .split(',')
-    .map((entry) => entry.trim())
-    .filter(Boolean)
-    .map((entry) => {
-      const idx = entry.indexOf(':');
-      if (idx === -1) return null;
-      const role = entry.slice(0, idx).trim();
-      const hash = entry.slice(idx + 1).trim();
-      if (role !== 'readonly' && role !== 'full') return null;
-      if (!hash) return null;
-      return { role, hash };
-    })
-    .filter(Boolean);
 }
 
 // Falls back to a random per-process secret if unset — sessions won't
@@ -484,11 +471,6 @@ export const config = Object.freeze({
   // shared fake Redis without colliding with a real deployment.
   quorum: Object.freeze({
     channelPrefix: process.env.QUORUM_CHANNEL_PREFIX || 'quorum:answers:',
-    // How long an owning instance waits for a cross-instance answer before
-    // treating the question as orphaned and letting the existing TTL/timeout
-    // path refund it. Bounded by pendingQuestionTtlMs so a dead dispatcher
-    // can never hold a question open longer than the normal pending TTL.
-    answerTimeoutMs: num(process.env.QUORUM_ANSWER_TIMEOUT_MS, 30_000),
   }),
 
   // Comma-separated list of allowed CORS origins, e.g.
@@ -509,15 +491,8 @@ export const config = Object.freeze({
   // or any productionSignals()) so a deployment that forgets LOG_FORMAT
   // still emits parseable logs; 'pretty' everywhere else. An explicit
   // LOG_FORMAT always wins.
-  logFormat: (process.env.LOG_FORMAT || (isProductionLike() ? 'json' : 'pretty')).toLowerCase(),
-  logLevel: (() => {
-    const raw = (process.env.LOG_LEVEL || 'info').toLowerCase();
-    const allowed = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'];
-    if (!allowed.includes(raw)) {
-      throw new Error(`LOG_LEVEL must be one of ${allowed.join(', ')} (got: ${process.env.LOG_LEVEL})`);
-    }
-    return raw;
-  })(),
+  logFormat: normalizedChoice('LOG_FORMAT', process.env.LOG_FORMAT, isProductionLike() ? 'json' : 'pretty', ['json', 'pretty']),
+  logLevel: normalizedChoice('LOG_LEVEL', process.env.LOG_LEVEL, 'info', ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']),
 
   // Prometheus scrape endpoint (metrics.js) and the probes behind its gauges
   // (healthProbes.js). METRICS_TOKEN unset = /metrics is open, which is the
@@ -658,6 +633,12 @@ export const config = Object.freeze({
     webhooks: Object.freeze({
       max: positiveInt('WEBHOOKS_RATE_LIMIT_MAX', 20),
       windowMs: positiveInt('WEBHOOKS_RATE_LIMIT_WINDOW_MS', 60_000),
+    }),
+    // #742: unauthenticated on-chain reads spend the same RPC quota as
+    // settlement, so they get their own per-IP bucket.
+    chainRead: Object.freeze({
+      max: positiveInt('CHAIN_READ_RATE_LIMIT_MAX', 30),
+      windowMs: positiveInt('CHAIN_READ_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
     // Code minting/redemption and onboarding. Tight on purpose: each
     // redemption is a durable write, and onboarding builds a transaction

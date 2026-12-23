@@ -4,9 +4,8 @@
 # available updates, including newly disclosed CVEs in already-installed
 # packages.
 #
-# Scope: this repo carries npm packages at the root, mcp-server/, and
-# sdk/typescript/; a Python package at sdk/python/; and GitHub Actions.
-# All are covered below (#739).
+# Scope: npm packages live at the repo root, in mcp-server/ and in
+# sdk/typescript/; sdk/python/ has a pyproject.toml and workflows pin actions.
 #
 # No auto-merge on purpose: this code moves real funds, so a human reviews
 # every dependency bump.
@@ -38,14 +37,13 @@ updates:
       timezone: Etc/UTC
     open-pull-requests-limit: 5
     commit-message:
-      prefix: "deps(mcp-server)"
+      prefix: "deps"
       include: scope
     groups:
       minor-and-patch:
         update-types:
           - minor
           - patch
-
   - package-ecosystem: npm
     directory: /sdk/typescript
     schedule:
@@ -55,14 +53,13 @@ updates:
       timezone: Etc/UTC
     open-pull-requests-limit: 5
     commit-message:
-      prefix: "deps(sdk/typescript)"
+      prefix: "deps"
       include: scope
     groups:
       minor-and-patch:
         update-types:
           - minor
           - patch
-
   - package-ecosystem: pip
     directory: /sdk/python
     schedule:
@@ -72,14 +69,13 @@ updates:
       timezone: Etc/UTC
     open-pull-requests-limit: 5
     commit-message:
-      prefix: "deps(sdk/python)"
+      prefix: "deps"
       include: scope
     groups:
       minor-and-patch:
         update-types:
           - minor
           - patch
-
   - package-ecosystem: github-actions
     directory: /
     schedule:
@@ -89,5 +85,10 @@ updates:
       timezone: Etc/UTC
     open-pull-requests-limit: 5
     commit-message:
-      prefix: "deps(actions)"
+      prefix: "deps"
       include: scope
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch

@@ -35,6 +35,7 @@ import { getWorkerDashboard } from './workerAnalytics.js';
 import { getGamificationProfile, getXpLeaderboard, badgeCatalog } from './gamification.js';
 import { stroopsToUsdc, resolveTier, MAX_SURGE_MULTIPLIER } from './pricing.js';
 import { checkRateLimit, claudeBudgetSpent, claudeBudgetRemaining } from './rateLimit.js';
+import { cachedChainRead } from './chainReadCache.js';
 import { issueSandboxChallenge, startSandboxFulfillment } from './sandbox.js';
 import { requireAdmin } from './adminAuth.js';
 import {
@@ -61,9 +62,10 @@ import {
 import { mountWorkerRiskRoutes } from './workerRisk.js';
 import { listPaymentReversals } from './paymentReversals.js';
 import { getAnchorConfig, isAnchorConfigured } from './anchorClient.js';
-import { createAnchorReportHandler } from './anchorRecords.js';
-import { resolveApiKey, extractApiKey, parseBearer } from './apiKeyAuth.js';
+import { recordAnchorTransaction, recordAnchorKyc } from './anchorRecords.js';
+import { resolveApiKey, extractApiKey } from './apiKeyAuth.js';
 import { parseConsensusRule } from './consensus.js';
+import { submitApiKeyQuestion } from './apiKeyAsk.js';
 import { getPrivatePool, addPoolWorkers, removePoolWorkers, PoolValidationError } from './privatePools.js';
 import {
   isBillingConfigured,
@@ -197,7 +199,10 @@ app.use(securityHeadersMiddleware());
 // CORS combined with unlimited requests is what makes any-origin request
 // flooding possible in the first place, so this is paired with the rate
 // limiting below, not a substitute for it.
-app.use(cors(config.allowedOrigins.includes('*') ? { origin: '*' } : { origin: config.allowedOrigins }));
+const exposedHeaders = ['Retry-After', 'X-Request-Id', 'X-Arbiter-Instance-Role'];
+app.use(cors(config.allowedOrigins.includes('*')
+  ? { origin: '*', exposedHeaders }
+  : { origin: config.allowedOrigins, exposedHeaders }));
 
 // Canary instances (INSTANCE_ROLE=canary) serve only read-only paths; every
 // other request gets a 503 the traffic splitter routes to the primary. A
@@ -249,7 +254,7 @@ function rateLimited(bucket, keyFn) {
     next();
   };
 }
-const byIp = (req) => req.ip;
+const byIp = (req) => rateLimitKey(req.ip);
 
 /** Bounded-concurrency map: runs at most `limit` tasks at once, preserving
  * input order in the result. Used for fan-outs that would otherwise issue
@@ -287,6 +292,7 @@ function paginateQuestions(questions, { limit, before }) {
   return { page, nextBefore };
 }
 
+
 /** Once SIGTERM starts a drain, new questions go elsewhere (the client
  * retries against whichever instance is live) while this one finishes the
  * fulfillments it already owns. */
@@ -294,17 +300,6 @@ function refuseWhileDraining(req, res, next) {
   if (!fulfillmentDrain.isDraining()) return next();
   res.set('Retry-After', '1');
   return res.status(503).json({ error: 'this instance is shutting down; retry shortly' });
-}
-
-async function storeReachable() {
-  const client = store.getClient();
-  if (!client) return true; // in-memory store: nothing to reach
-  const timeoutMs = config.health?.storePingTimeoutMs ?? 1_000;
-  try {
-    return (await Promise.race([client.ping(), new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs))])) === 'PONG';
-  } catch {
-    return false;
-  }
 }
 
 app.get('/metrics', metricsHandler({ token: config.metrics.token }));
@@ -497,32 +492,20 @@ app.post('/oracle', refuseWhileDraining, rateLimited('oracle', byIp), async (req
       return res.status(402).json({ error: 'insufficient credit balance — top up via POST /billing/checkout' });
     }
 
-    // Split the try so a settleReservation failure after a successful charge
-    // (#730) does not refund a live question. askMetered failure → full refund
-    // + 503. settleReservation failure after success → log + 202 (the durable
-    // pending-reservation record stays for reconcilePendingReservations).
-    let askResult;
-    try {
-      askResult = await askMetered(config.billing.fiatPoolAddress, question, tier, category, {
-        ownerAccountId: apiKeyAccountId, // routes this customer's settlement webhooks
-        consensusRule: consensus.rule,
-        questionId: reservedQuestionId,
-      });
-    } catch (err) {
-      // Charge failed before dispatch — full refund is safe; no question is live.
-      await settleReservation(apiKeyAccountId, maxStroops, 0, reservedQuestionId);
-      req.log.error({ err, apiKeyAccountId }, 'fiat-pool charge failed — platform pooled balance may be low');
-      return res.status(503).json({ error: 'temporarily unable to process — try again shortly' });
-    }
-    try {
-      await settleReservation(apiKeyAccountId, maxStroops, Number(askResult.amountStroops), reservedQuestionId);
-    } catch (err) {
-      // The question is already live. Do not refund — the pending-reservation
-      // record is left for reconcilePendingReservations to settle against the
-      // actual charge. Return 202 so the client does not retry and double-charge.
-      req.log.error({ err, apiKeyAccountId, jobId: askResult.jobId }, 'settleReservation failed after successful charge — sweeper will reconcile');
-    }
-    return res.status(202).json({ ...askResult, statusUrl: `/oracle/${askResult.jobId}` });
+    const outcome = await submitApiKeyQuestion({
+      askMetered,
+      settleReservation,
+      log: req.log,
+      accountId: apiKeyAccountId,
+      maxStroops,
+      questionId: reservedQuestionId,
+      question,
+      tier,
+      category,
+      consensusRule: consensus.rule,
+      fiatPoolAddress: config.billing.fiatPoolAddress,
+    });
+    return res.status(outcome.status).json(outcome.body);
   }
 
   if (payerAddress) {
@@ -1063,7 +1046,8 @@ app.post('/sponsor/stake', rateLimited('sponsor', byIp), async (req, res) => {
     return res.status(400).json({ error: 'xdr, workerAddress, and amountStroops are required' });
   }
   try {
-    const result = await feeBumpStake(xdr, workerAddress, amountStroops);
+    const parsed = parseStroops(amountStroops, 'amountStroops');
+    const result = await feeBumpStake(xdr, workerAddress, parsed);
     res.json(result);
   } catch (err) {
     req.log.error({ err }, 'sponsor stake failed');
@@ -1077,16 +1061,17 @@ app.post('/sponsor/withdraw', rateLimited('sponsor', byIp), async (req, res) => 
     return res.status(400).json({ error: 'xdr, workerAddress, and amountStroops are required' });
   }
   try {
+    const parsed = parseStroops(amountStroops, 'amountStroops');
     // beneficiaryAddress is opt-in: present -> the worker signed a
     // withdraw_to() call routing the payout elsewhere; absent -> the
     // ordinary withdraw() call paying the worker's own address.
     const result = beneficiaryAddress
-      ? await feeBumpWithdrawTo(xdr, workerAddress, beneficiaryAddress, amountStroops)
-      : await feeBumpWithdraw(xdr, workerAddress, amountStroops);
+      ? await feeBumpWithdrawTo(xdr, workerAddress, beneficiaryAddress, parsed)
+      : await feeBumpWithdraw(xdr, workerAddress, parsed);
     // The relay only lands a transaction the worker signed that matches
     // this exact withdraw call, so a success here is a real withdrawal.
     await recordWorkerWithdrawal(workerAddress, {
-      amountStroops,
+      amountStroops: parsed.toString(),
       txHash: result.hash,
       beneficiaryAddress: beneficiaryAddress || null,
     }).catch((err) => req.log.error({ err }, 'failed to record withdrawal in earnings ledger'));
@@ -1107,7 +1092,8 @@ app.post('/sponsor/withdraw-balance', rateLimited('sponsor', byIp), async (req, 
     return res.status(400).json({ error: 'xdr, payerAddress, and amountStroops are required' });
   }
   try {
-    const result = await feeBumpWithdrawBalance(xdr, payerAddress, amountStroops);
+    const parsed = parseStroops(amountStroops, 'amountStroops');
+    const result = await feeBumpWithdrawBalance(xdr, payerAddress, parsed);
     res.json(result);
   } catch (err) {
     req.log.error({ err }, 'sponsor withdraw-balance failed');
@@ -1119,20 +1105,22 @@ app.post('/sponsor/withdraw-balance', rateLimited('sponsor', byIp), async (req, 
 // Worker on-chain balances — accrued earnings and staked bond.
 // ---------------------------------------------------------------------
 
-app.get('/workers/:address/owed', async (req, res) => {
+app.get('/workers/:address/owed', rateLimited('chainRead', byIp), async (req, res) => {
   try {
-    const owedStroops = await getOwedOnChain(req.params.address);
-    res.json({ owedStroops: owedStroops.toString(), owed: stroopsToUsdc(owedStroops) });
+    const owedStroops = await cachedChainRead('owed', req.params.address, async () =>
+      (await getOwedOnChain(req.params.address)).toString());
+    res.json({ owedStroops, owed: stroopsToUsdc(BigInt(owedStroops)) });
   } catch (err) {
     req.log.error({ err }, 'worker owed lookup failed');
     res.status(500).json({ error: err.message });
   }
 });
 
-app.get('/workers/:address/stake', async (req, res) => {
+app.get('/workers/:address/stake', rateLimited('chainRead', byIp), async (req, res) => {
   try {
-    const stakeStroops = await getStakeOnChain(req.params.address);
-    res.json({ stakeStroops: stakeStroops.toString(), stake: stroopsToUsdc(stakeStroops) });
+    const stakeStroops = await cachedChainRead('stake', req.params.address, async () =>
+      (await getStakeOnChain(req.params.address)).toString());
+    res.json({ stakeStroops, stake: stroopsToUsdc(BigInt(stakeStroops)) });
   } catch (err) {
     req.log.error({ err }, 'worker stake lookup failed');
     res.status(500).json({ error: err.message });
@@ -1481,7 +1469,11 @@ app.get('/app/events', async (req, res) => {
   });
   res.flushHeaders();
 
-  registerWorker(workerId, res, categories);
+  try {
+    await registerWorker(workerId, res, categories);
+  } catch (err) {
+    req.log.warn({ err, workerId }, 'failed to register worker presence');
+  }
   // Shared-IP signal for collusion.js (stored only as an HMAC). Not awaited:
   // it's bookkeeping and must never delay the SSE handshake.
   recordWorkerIp(workerId, req.ip);
@@ -1500,8 +1492,6 @@ app.post('/app/answer', rateLimited('answer', byIp), async (req, res) => {
   if (!questionId || !workerId || typeof answer !== 'string') {
     return res.status(400).json({ error: 'questionId, workerId, and answer are required' });
   }
-  // Reject blank or whitespace-only answers so they cannot fill a quorum slot
-  // with no visible content (issue #738).
   if (answer.replace(/[\s\u200B-\u200D\uFEFF]/g, '') === '') {
     return res.status(400).json({ error: 'answer must not be blank' });
   }
@@ -1584,6 +1574,12 @@ app.get('/admin/referrals', requireAdmin, async (req, res) => {
 // payers they brought in. Bookkeeping only — nothing here is paid out.
 app.get('/admin/referral-earnings', requireAdmin, async (req, res) => {
   res.json({ workers: await listReferralEarnings() });
+});
+
+// Payment reversals recorded by billing (issue #654): chargebacks and other
+// reversals are invisible to operators without this read-only listing.
+app.get('/admin/reversals', requireAdmin, async (req, res) => {
+  res.json({ reversals: await listPaymentReversals() });
 });
 
 // Where admin reads are coming from (replica or primary) and the replica's

@@ -98,7 +98,7 @@ Not paused:
   "dispatchPaused": false,
   "windows": [
     {
-      "id": "holiday-2025-12-25",
+      "id": "mw_550e8400-e29b-41d4-a716-446655440000",
       "reason": "Christmas holiday",
       "startsAt": "2025-12-25T00:00:00.000Z",
       "endsAt": "2025-12-26T00:00:00.000Z"
@@ -530,3 +530,6 @@ vulnerabilities per [SECURITY.md](SECURITY.md).
 
 <!-- handsoff-issue-546 -->
 - #546: Stop describing the admin console as read-only in the README
+
+<!-- handsoff-issue-641 -->
+- #641: readPresence runs Redis KEYS plus N sequential GETs on every /health and /stats call
