@@ -76,7 +76,7 @@ bounded job-id index (the most recent 5,000 jobs) in memory.
 - **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
 - **Response:** `{ workers: Worker[] }`
 
-Lists registered workers.
+Lists registered workers. Pagination via `limit`/`offset` query params (see above).
 
 ---
 
@@ -110,7 +110,7 @@ eligibility. Backed by [`src/workerRisk.js`](../../src/workerRisk.js).
 - **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
 - **Response:** `{ payers: Payer[] }`
 
-Lists registered payers.
+Lists registered payers. Pagination via `limit`/`offset` query params (see above).
 
 ---
 
