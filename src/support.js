@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { verifySessionToken } from './workerAuth.js';
+import { verifySession } from './workerAuth.js';
 import { getPayerQuestionIds } from './payerIndex.js';
-import { getKnownWorkerIds, getReputation } from './dispatch.js';
 import { getJob } from './jobs.js';
 import { appendAuditLog, listAuditLog } from './auditLog.js';
 
@@ -11,7 +10,7 @@ import { appendAuditLog, listAuditLog } from './auditLog.js';
  * v1 is deliberately a ticket-creation API, not real-time chat: a payer or
  * worker opens an authenticated thread about a specific concern (optionally
  * a specific questionId), and admins list/respond/close those tickets. This
- * reuses the existing session-token mechanism (verifySessionToken from
+ * reuses the existing session-token mechanism (verifySession from
  * workerAuth.js) rather than inventing a third identity system, and follows
  * the jobs.js/payerIndex.js indexing convention for durable records.
  */
@@ -83,7 +82,11 @@ export async function isQuestionLinkedToAddress(address, questionId) {
   if (payerIds.includes(questionId)) return true;
 
   const job = await getJob(questionId).catch(() => null);
-  if (job && job.workerId === address) return true;
+  if (job) {
+    if (job.workerId === address) return true;
+    if (Array.isArray(job.matchingWorkers) && job.matchingWorkers.includes(address)) return true;
+    if (Array.isArray(job.slashedWorkers) && job.slashedWorkers.includes(address)) return true;
+  }
 
   return false;
 }
@@ -114,8 +117,8 @@ export async function createTicket(address, questionId, message, { sessionToken 
     throw err;
   }
 
-  const session = await verifySessionToken(address, sessionToken).catch(() => null);
-  if (!session || session.address !== address) {
+  const verifiedAddress = await verifySession(sessionToken).catch(() => null);
+  if (!verifiedAddress || verifiedAddress !== address) {
     const err = new Error('invalid or missing session token for address');
     err.status = 401;
     throw err;
