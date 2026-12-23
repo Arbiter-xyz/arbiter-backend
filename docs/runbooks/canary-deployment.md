@@ -10,8 +10,8 @@ Every step has a sign-off criterion: do not advance until it is met.
 It does **not** cover blue-green automation (#90) or giving the canary its own worker pool, which
 needs federated worker pools (#85) first. Until then a canary serves read-only traffic only.
 
-See [`docs/api/health-and-metrics.md`](../api/health-and-metrics.md) for the `/health`, `/stats`
-and `/metrics` contracts referenced below.
+For rotating `SESSION_SECRET` across instances, see
+[`session-secret-rotation.md`](./session-secret-rotation.md).
 
 ## Why a canary needs special handling
 

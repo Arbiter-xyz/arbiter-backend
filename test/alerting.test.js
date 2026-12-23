@@ -10,12 +10,30 @@ import {
 
 function withWebhook(url, fn) {
   const original = config.alerting?.webhookUrl;
-  if (!config.alerting) config.alerting = {};
-  config.alerting.webhookUrl = url;
+  const descriptor = Object.getOwnPropertyDescriptor(config.alerting ?? {}, 'webhookUrl');
+  if (!config.alerting) {
+    Object.defineProperty(config, 'alerting', {
+      value: {},
+      writable: true,
+      configurable: true,
+    });
+  }
+  Object.defineProperty(config.alerting, 'webhookUrl', {
+    value: url,
+    writable: true,
+    configurable: true,
+  });
   try {
     return fn();
   } finally {
-    config.alerting.webhookUrl = original;
+    if (descriptor) {
+      Object.defineProperty(config.alerting, 'webhookUrl', descriptor);
+    } else {
+      delete config.alerting.webhookUrl;
+    }
+    if (original === undefined && !descriptor) {
+      // leave property absent
+    }
   }
 }
 
