@@ -41,10 +41,203 @@ export async function getKnownAnchorAddresses(readStore = store) {
   return (await readStore.get(ADDRESS_INDEX_KEY)) || [];
 }
 
-export async function recordAnchorTransaction(address, { kind, status, amount, assetCode, anchorTransactionId }) {
-  if (kind !== 'deposit' && kind !== 'withdrawal') {
-    throw new Error(`unknown anchor transaction kind: ${kind}`);
+// ---------------------------------------------------------------------------
+// Input validation (#716). Every field here is client-supplied, lands in a
+// durable TTL-less record, and is rendered in the operator console
+// (/admin/payouts, /admin/kyc), so each one is held to a closed type, length
+// and vocabulary before anything is written.
+// ---------------------------------------------------------------------------
+
+export const ANCHOR_REPORT_KINDS = Object.freeze(['deposit', 'withdrawal', 'kyc']);
+
+// SEP-24 transaction `status` values.
+export const SEP24_TRANSACTION_STATUSES = Object.freeze([
+  'incomplete',
+  'pending_user_transfer_start',
+  'pending_user_transfer_complete',
+  'pending_external',
+  'pending_anchor',
+  'on_hold',
+  'pending_stellar',
+  'pending_trust',
+  'pending_user',
+  'completed',
+  'refunded',
+  'expired',
+  'no_market',
+  'too_small',
+  'too_large',
+  'error',
+]);
+
+// SEP-12 customer `status` values.
+export const SEP12_CUSTOMER_STATUSES = Object.freeze(['ACCEPTED', 'PROCESSING', 'NEEDS_INFO', 'REJECTED']);
+
+export const MAX_STATUS_LENGTH = 64;
+export const MAX_AMOUNT_LENGTH = 32;
+export const MAX_ANCHOR_TRANSACTION_ID_LENGTH = 128;
+export const MAX_TIER_STRING_LENGTH = 32;
+export const MAX_TIER_INTEGER = 100;
+
+const AMOUNT_RE = /^\d+(?:\.\d+)?$/;
+const ASSET_CODE_RE = /^[A-Za-z0-9]{1,12}$/;
+// Printable ASCII only: no control characters or newlines reach the console.
+const ANCHOR_TRANSACTION_ID_RE = /^[\x20-\x7E]+$/;
+const TIER_STRING_RE = /^[A-Za-z0-9_.-]+$/;
+
+/** Thrown by recordAnchorTransaction/recordAnchorKyc on invalid input, so a
+ * caller can tell a 400 apart from a store failure (500). */
+export class AnchorReportValidationError extends Error {
+  constructor(field, message) {
+    super(message);
+    this.name = 'AnchorReportValidationError';
+    this.field = field;
+    this.status = 400;
   }
+}
+
+const absent = (v) => v === undefined || v === null;
+
+function checkStatus(kind, status) {
+  if (typeof status !== 'string' || status.length === 0) return 'status is required and must be a string';
+  if (status.length > MAX_STATUS_LENGTH) return `status must be at most ${MAX_STATUS_LENGTH} characters`;
+  const vocabulary = kind === 'kyc' ? SEP12_CUSTOMER_STATUSES : SEP24_TRANSACTION_STATUSES;
+  if (!vocabulary.includes(status)) {
+    return `status must be a ${kind === 'kyc' ? 'SEP-12 customer' : 'SEP-24 transaction'} status: ${vocabulary.join(', ')}`;
+  }
+  return null;
+}
+
+function checkAmount(amount) {
+  if (absent(amount)) return null;
+  if (typeof amount !== 'string') return 'amount must be a decimal string, e.g. "10.50"';
+  if (amount.length > MAX_AMOUNT_LENGTH) return `amount must be at most ${MAX_AMOUNT_LENGTH} characters`;
+  if (!AMOUNT_RE.test(amount)) return 'amount must be a non-negative decimal string, e.g. "10.50"';
+  return null;
+}
+
+function checkAssetCode(assetCode) {
+  if (absent(assetCode)) return null;
+  if (typeof assetCode !== 'string' || !ASSET_CODE_RE.test(assetCode)) {
+    return 'assetCode must be 1-12 letters or digits, e.g. "USDC"';
+  }
+  return null;
+}
+
+function checkAnchorTransactionId(id) {
+  if (absent(id) || id === '') return 'anchorTransactionId is required for deposit/withdrawal reports';
+  if (typeof id !== 'string') return 'anchorTransactionId must be a string';
+  if (id.length > MAX_ANCHOR_TRANSACTION_ID_LENGTH) {
+    return `anchorTransactionId must be at most ${MAX_ANCHOR_TRANSACTION_ID_LENGTH} characters`;
+  }
+  if (!ANCHOR_TRANSACTION_ID_RE.test(id)) return 'anchorTransactionId must be printable ASCII';
+  return null;
+}
+
+function checkTier(tier) {
+  if (absent(tier)) return null;
+  if (typeof tier === 'number') {
+    if (Number.isInteger(tier) && tier >= 0 && tier <= MAX_TIER_INTEGER) return null;
+    return `tier must be an integer from 0 to ${MAX_TIER_INTEGER}, or a short string`;
+  }
+  if (typeof tier === 'string' && tier.length >= 1 && tier.length <= MAX_TIER_STRING_LENGTH && TIER_STRING_RE.test(tier)) {
+    return null;
+  }
+  return `tier must be a string of 1-${MAX_TIER_STRING_LENGTH} letters, digits, '_', '.' or '-', or an integer from 0 to ${MAX_TIER_INTEGER}`;
+}
+
+/**
+ * Validates a POST /anchor/report body (or the fields a caller passes to
+ * recordAnchorTransaction/recordAnchorKyc). Returns either
+ *   { ok: true, report }  with only the fields stored for that kind, or
+ *   { ok: false, field, error }  naming the first offending field.
+ * Never throws, and never echoes the raw input back in `error`.
+ */
+export function validateAnchorReport(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { ok: false, field: null, error: 'request body must be a JSON object' };
+  }
+  const { kind, status, amount, assetCode, anchorTransactionId, tier } = body;
+  const fail = (field, error) => ({ ok: false, field, error });
+
+  if (typeof kind !== 'string' || !ANCHOR_REPORT_KINDS.includes(kind)) {
+    return fail('kind', `kind must be one of: ${ANCHOR_REPORT_KINDS.join(', ')}`);
+  }
+
+  let error = checkStatus(kind, status);
+  if (error) return fail('status', error);
+
+  if (kind === 'kyc') {
+    error = checkTier(tier);
+    if (error) return fail('tier', error);
+    const report = { kind, status };
+    if (!absent(tier)) report.tier = tier;
+    return { ok: true, report };
+  }
+
+  error = checkAnchorTransactionId(anchorTransactionId);
+  if (error) return fail('anchorTransactionId', error);
+  error = checkAmount(amount);
+  if (error) return fail('amount', error);
+  error = checkAssetCode(assetCode);
+  if (error) return fail('assetCode', error);
+
+  const report = { kind, status, anchorTransactionId };
+  if (!absent(amount)) report.amount = amount;
+  if (!absent(assetCode)) report.assetCode = assetCode;
+  return { ok: true, report };
+}
+
+function validateOrThrow(fields) {
+  const result = validateAnchorReport(fields);
+  if (!result.ok) throw new AnchorReportValidationError(result.field, result.error);
+  return result.report;
+}
+
+/**
+ * Express handler for POST /anchor/report. Dependencies are injectable so
+ * the 401/400/500 behavior is testable without booting server.js. Session
+ * check first (unchanged), then validation, then the write. A store failure
+ * is logged and answered with a generic 500: its message can carry internal
+ * detail (Redis/Postgres errors) that the client has no business seeing.
+ */
+export function createAnchorReportHandler({
+  verifySession,
+  recordTransaction = recordAnchorTransaction,
+  recordKyc = recordAnchorKyc,
+}) {
+  return async function anchorReportHandler(req, res) {
+    const { address, token } = req.body || {};
+    if ((await verifySession(token)) !== address) {
+      return res.status(401).json({
+        error: 'a valid session token for this address is required — see POST /payers/:address/session or /workers/:address/session',
+      });
+    }
+
+    const result = validateAnchorReport(req.body);
+    if (!result.ok) return res.status(400).json({ error: result.error, field: result.field });
+
+    try {
+      if (result.report.kind === 'kyc') await recordKyc(address, result.report);
+      else await recordTransaction(address, result.report);
+    } catch (err) {
+      if (err instanceof AnchorReportValidationError) {
+        return res.status(400).json({ error: err.message, field: err.field });
+      }
+      req.log?.error({ err }, 'failed to store anchor report');
+      return res.status(500).json({ error: 'failed to store anchor report' });
+    }
+    res.json({ ok: true });
+  };
+}
+
+export async function recordAnchorTransaction(address, fields) {
+  const kind = fields?.kind;
+  if (kind !== 'deposit' && kind !== 'withdrawal') {
+    const shown = typeof kind === 'string' ? JSON.stringify(kind.slice(0, 32)) : typeof kind;
+    throw new AnchorReportValidationError('kind', `unknown anchor transaction kind: ${shown}`);
+  }
+  const { status, amount, assetCode, anchorTransactionId } = validateOrThrow(fields);
   const key = TX_PREFIX + address;
   const existing = (await store.get(key)) || [];
   const record = { kind, status, amount, assetCode, anchorTransactionId, reportedAt: Date.now() };
@@ -63,7 +256,8 @@ export async function getAnchorTransactions(address, readStore = store) {
   return (await readStore.get(TX_PREFIX + address)) || [];
 }
 
-export async function recordAnchorKyc(address, { status, tier }) {
+export async function recordAnchorKyc(address, fields) {
+  const { status, tier } = validateOrThrow({ ...fields, kind: 'kyc' });
   await store.set(KYC_PREFIX + address, { status, tier, reportedAt: Date.now() });
   await indexAddress(address);
 }

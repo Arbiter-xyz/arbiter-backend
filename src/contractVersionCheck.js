@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { xdr } from '@stellar/stellar-sdk';
 import { config } from './config.js';
 import { getServer } from './stellarClient.js';
 
@@ -19,18 +18,27 @@ export function hashWasm(wasm) {
  * RPC call fails.
  */
 export async function fetchDeployedWasmHash(contractId) {
-  const server = getServer();
-  const { entries } = await server.getContractData(
-    contractId,
-    xdr.ScVal.scvLedgerKeyContractInstance(),
-  );
-  const instance = entries?.[0]?.val?.instance?.() ?? entries?.[0]?.val?.contractData?.()?.val?.instance?.();
-  const executable = instance?.executable?.();
-  if (!executable || executable.switch() !== xdr.ContractExecutableType.contractExecutableWasm()) {
-    return null;
-  }
-  const wasmHash = executable.wasmHash();
-  return Buffer.from(wasmHash).toString('hex').toLowerCase();
+  // getContractInstance() (stellar-sdk 17) does the instance-key lookup and
+  // unwraps LedgerEntryData -> ScVal -> ScContractInstance. The previous
+  // code destructured `{ entries }` from getContractData(), which returns a
+  // single entry, so it never found an executable and the check always
+  // reported "no wasm executable" (#228).
+  const instance = await getServer().getContractInstance(contractId);
+  return wasmHashFromInstance(instance);
+}
+
+/**
+ * Lowercase hex wasm hash of an `xdr.ScContractInstance`, or null when its
+ * executable isn't a wasm (e.g. a Stellar Asset Contract). Pure, so the XDR
+ * handling is testable without an RPC endpoint.
+ */
+export function wasmHashFromInstance(instance) {
+  const executable = instance?.executable;
+  if (!executable || executable.type !== 'contractExecutableWasm') return null;
+  // xdr.Hash wraps its 32 bytes in `.value`.
+  const bytes = executable.wasmHash?.value ?? executable.wasmHash;
+  if (!bytes) return null;
+  return Buffer.from(bytes).toString('hex').toLowerCase();
 }
 
 /**

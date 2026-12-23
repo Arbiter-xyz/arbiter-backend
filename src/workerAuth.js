@@ -70,11 +70,14 @@ export async function verifyChallengeAndIssueSession(workerAddress, signedXdr) {
 
     const op = tx.operations[0];
     if (op.type !== 'manageData' || op.name !== MANAGE_DATA_NAME) return null;
-    if (op.value?.toString() !== expectedNonce) return null;
+    // stellar-sdk 17 (#228) decodes manageData values as Uint8Array, whose
+    // toString() is "97,98,..." rather than the text, so decode explicitly.
+    if (!op.value || Buffer.from(op.value).toString('utf8') !== expectedNonce) return null;
 
     if (tx.signatures.length !== 1) return null;
     const kp = Keypair.fromPublicKey(workerAddress);
-    const valid = kp.verify(tx.hash(), tx.signatures[0].signature());
+    // stellar-sdk 17: DecoratedSignature fields are properties, not methods.
+    const valid = kp.verify(tx.hash(), tx.signatures[0].signature);
     if (!valid) return null;
 
     await store.delete(CHALLENGE_PREFIX + workerAddress); // one-time use — no replay
