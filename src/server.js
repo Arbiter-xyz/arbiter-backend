@@ -137,7 +137,7 @@ import {
 import { runRecoverySweep, defaultRecoveryDeps, startRecoverySweeper } from './disasterRecovery.js';
 import { startHealthProbes } from './healthProbes.js';
 import { checkContractVersion } from './contractVersionCheck.js';
-import { installCrashHandlers } from './crashHandlers.js';
+import { createChainReadCache } from './chainReadCache.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 

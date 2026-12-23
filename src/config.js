@@ -671,6 +671,13 @@ export const config = Object.freeze({
       max: positiveInt('REFERRALS_RATE_LIMIT_MAX', 10),
       windowMs: positiveInt('REFERRALS_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
+    // Public on-chain balance reads (/workers/:address/owed and /stake) run
+    // an RPC simulation per call, so they get their own bucket (#742) —
+    // separate from 'sponsor', which guards fee-paying sponsor endpoints.
+    chainRead: Object.freeze({
+      max: num(process.env.CHAIN_READ_RATE_LIMIT_MAX, 30),
+      windowMs: num(process.env.CHAIN_READ_RATE_LIMIT_WINDOW_MS, 60_000),
+    }),
   }),
 
   vapid: Object.freeze({

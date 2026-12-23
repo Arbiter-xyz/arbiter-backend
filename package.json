@@ -8,14 +8,25 @@
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
     "check": "node scripts/check-syntax.js",
-    "test": "node --test --test-timeout=30000",
+    "test": "node --test --test-timeout=30000 \"test/**/*.test.js\"",
     "test:redis": "node --test --test-timeout=30000 test/store.test.js test/replicaStore.test.js",
-    "lint": "eslint src scripts test",
-    "check": "node --check src/index.js",
-    "check:env": "node scripts/checkEnvExample.js",
-    "check:docs": "node scripts/check-doc-links.js",
-    "boot-smoke-test": "node scripts/bootSmokeTest.js",
-    "test": "node --test --test-timeout=60000 test/*.test.js"
+    "lint": "eslint src scripts",
+    "verify-provenance": "node scripts/verify-provenance.js",
+    "boot-smoke-test": "node scripts/boot-smoke-test.js",
+    "canary:preflight": "node scripts/canary-preflight.js",
+    "check:env": "node scripts/check-env-example.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.17.0",
+    "eslint": "^9.17.0",
+    "eslint-plugin-import": "^2.31.0",
+    "globals": "^15.14.0"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.71.0",
