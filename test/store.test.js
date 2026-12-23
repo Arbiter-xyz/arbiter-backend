@@ -22,6 +22,7 @@ class FakeRedisClient {
   constructor() {
     this.data = new Map();
     this.hashes = new Map();
+    this.sets = new Map();
   }
   async get(key) {
     return this.data.has(key) ? String(this.data.get(key)) : null;
@@ -60,6 +61,25 @@ class FakeRedisClient {
     if (!hash || !Object.prototype.hasOwnProperty.call(hash, field)) return 0;
     delete hash[field];
     return 1;
+  }
+  async sadd(key, ...members) {
+    const set = this.sets.get(key) || new Set();
+    let added = 0;
+    for (const m of members.flat()) {
+      if (!set.has(String(m))) {
+        set.add(String(m));
+        added += 1;
+      }
+    }
+    this.sets.set(key, set);
+    return added;
+  }
+  async smembers(key) {
+    const set = this.sets.get(key);
+    return set ? [...set] : [];
+  }
+  async pttl(key) {
+    return this.data.has(key) ? -1 : -2;
   }
   async eval(_script, _numKeys, key, amount) {
     const current = Number(this.data.get(key)) || 0;

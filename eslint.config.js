@@ -22,7 +22,27 @@ export default [
     rules: {
       'no-undef': 'error',
       'no-redeclare': 'error',
-      'no-unused-vars': ['warn', { args: 'none', varsIgnorePattern: '^_' }],
+      'no-unused-vars': 'error',
+      'import/no-unresolved': 'error',
+      'import/named': 'error',
+    },
+    settings: {
+      'import/resolver': { node: { extensions: ['.js'] } },
+    },
+  },
+  {
+    files: ['test/**/*.js'],
+    ignores: ['node_modules/**', 'arbiter-app/**', 'mcp-server/**', 'sdk/**'],
+    plugins: { import: importPlugin },
+    languageOptions: {
+      ecmaVersion: 2022,
+      sourceType: 'module',
+      globals: { ...globals.node },
+    },
+    rules: {
+      'no-undef': 'error',
+      'no-redeclare': 'error',
+      'no-unused-vars': 'error',
       'import/no-unresolved': 'error',
       'import/named': 'error',
     },

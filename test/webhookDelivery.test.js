@@ -261,3 +261,89 @@ test('settlement completes normally, and promptly, even when every delivery fail
   assert.equal(r.requests.length, 3); // ...and then stop
   assert.equal((await getJob(jobId)).outcome, 'refund_pending_timeout'); // settlement state untouched
 });
+
+// #646 — the delivery timeout is an overall deadline, not an idle timeout, and
+// response bodies are never read.
+
+test('a slow-drip receiver is aborted at the overall deadline instead of holding the slot', async () => {
+  const sockets = new Set();
+  let requests = 0;
+  const server = http.createServer((req, res) => {
+    requests += 1;
+    req.resume();
+    // Send the status line and headers, then trickle one byte at a time
+    // forever: an idle timeout would never fire.
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.write('.');
+    const drip = setInterval(() => {
+      if (!res.destroyed && !res.writableEnded) res.write('.');
+    }, 100);
+    res.on('close', () => clearInterval(drip));
+  });
+  server.on('connection', (s) => {
+    sockets.add(s);
+    s.on('close', () => sockets.delete(s));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}/drip`;
+
+  const o = owner();
+  await registerWebhook(o, url);
+  const [target] = await getDeliveryTargets(o);
+
+  const started = Date.now();
+  const result = await deliverWithRetry(target, buildSettlementEvent('646a', { status: 'settled' }));
+  const elapsed = Date.now() - started;
+
+  for (const s of sockets) s.destroy();
+  await new Promise((r) => server.close(r));
+
+  assert.equal(result.ok, false);
+  assert.equal(result.attempts, 3); // each attempt aborted, then retried to the cap
+  assert.equal(requests, 3);
+  // 3 attempts at the per-attempt deadline (200ms in this env) plus backoff
+  // (25ms + 50ms) — far below the ~100ms-per-byte drip that would never end.
+  assert.ok(elapsed < 5000, `delivery took ${elapsed}ms`);
+});
+
+test('response bodies are not read: the connection is dropped right after the status line', async () => {
+  let bodyBytesWritten = 0;
+  let bodyFullyWritten = false;
+  let closedEarly = false;
+  const server = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'application/octet-stream' });
+    // A large body the receiver keeps writing until the client goes away.
+    const chunk = Buffer.alloc(64 * 1024, 0x2e);
+    const pump = () => {
+      while (!res.destroyed && !res.writableEnded) {
+        bodyBytesWritten += chunk.length;
+        if (!res.write(chunk)) {
+          res.once('drain', pump);
+          return;
+        }
+      }
+    };
+    res.on('close', () => {
+      if (!bodyFullyWritten) closedEarly = true;
+    });
+    res.on('finish', () => {
+      bodyFullyWritten = true;
+    });
+    pump();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}/big`;
+
+  const o = owner();
+  await registerWebhook(o, url);
+  const [target] = await getDeliveryTargets(o);
+
+  const result = await deliverWithRetry(target, buildSettlementEvent('646b', { status: 'settled' }));
+  await new Promise((r) => server.close(r));
+
+  assert.deepEqual(result, { ok: true, attempts: 1, status: 200 });
+  assert.equal(bodyFullyWritten, false, 'client read the whole response body');
+  assert.equal(closedEarly, true, 'connection was not closed before the body finished');
+  assert.ok(bodyBytesWritten > 0, 'server never got to write any body');
+});

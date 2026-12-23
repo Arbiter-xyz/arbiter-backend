@@ -12,6 +12,9 @@ export function validateQuestion(question, maxLength = config.maxQuestionLength)
   if (!question || typeof question !== 'string') {
     return 'body.question (string) is required';
   }
+  if (question.replace(/[\s\u200B-\u200D\uFEFF]/g, '') === '') {
+    return 'body.question must not be blank';
+  }
   if (question.length > maxLength) {
     return `body.question must be at most ${maxLength} characters`;
   }

@@ -1,0 +1,38 @@
+name: Feature request
+about: Suggest an improvement or new capability for arbiter-backend
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting a feature. Please describe the problem first so we can evaluate the proposal in context.
+
+        **Do not include secrets, private keys, API tokens, or credentials in this request.**
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What problem are you trying to solve? What is currently difficult or impossible?
+    validations:
+      required: true
+  - type: textarea
+    id: who
+    attributes:
+      label: Who has this problem
+      description: Who is affected (e.g. operators, integrators, API consumers) and how often?
+    validations:
+      required: true
+  - type: textarea
+    id: proposed-change
+    attributes:
+      label: Proposed change
+      description: Describe the change you would like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: displaces
+    attributes:
+      label: What it displaces
+      description: What existing behaviour, config, or surface area would this change or replace?
+    validations:
+      required: false

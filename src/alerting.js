@@ -1,7 +1,7 @@
 import { config } from './config.js';
 import { logger } from './logger.js';
 import { getTreasury } from './admin.js';
-import { getStore } from './store.js';
+import { store } from './store.js';
 
 /**
  * On-call alerting. The failure paths that already produce a tagged job
@@ -26,49 +26,55 @@ export function isAlertingConfigured() {
 }
 
 const ALERT_COOLDOWN_PREFIX = 'alert_cooldown:';
+const ALERT_SUPPRESSED_PREFIX = 'alert_suppressed:';
 
-// Returns { deliver, suppressed } for this key at `now`. Suppressed alerts
-// bump the counter; the first alert after the cooldown expires delivers with
-// the accumulated count and resets it.
-function throttleAlert(key, now) {
-  const store = getStore();
-  const storeKey = `${ALERT_COOLDOWN_PREFIX}${key}`;
-  const state = store.get(storeKey);
-  if (state && now - state.lastSentAt < config.alerting.cooldownMs) {
-    store.set(storeKey, { lastSentAt: state.lastSentAt, suppressed: (state.suppressed || 0) + 1 });
+// Returns { deliver, suppressed } for this key. setNX with the cooldown TTL is
+// the cross-instance delivery gate: only the first caller inside the window
+// wins and delivers. Losers bump the suppressed counter, which the next
+// delivered alert reads and resets.
+async function throttleAlert(key) {
+  const cooldownMs = config.alerting.alertCooldownMs;
+  const cooldownKey = `${ALERT_COOLDOWN_PREFIX}${key}`;
+  const suppressedKey = `${ALERT_SUPPRESSED_PREFIX}${key}`;
+  const acquired = await store.setNX(cooldownKey, Date.now(), cooldownMs);
+  if (!acquired) {
+    await store.incr(suppressedKey, cooldownMs);
     return { deliver: false, suppressed: 0 };
   }
-  const suppressed = state?.suppressed || 0;
-  store.set(storeKey, { lastSentAt: now, suppressed: 0 });
+  const suppressed = Number(await store.get(suppressedKey)) || 0;
+  if (suppressed > 0) await store.del(suppressedKey);
   return { deliver: true, suppressed };
 }
 
 export function raiseAlert(key, summary, details = {}) {
   if (!isAlertingConfigured()) return;
   try {
-    const { deliver, suppressed } = throttleAlert(key, Date.now());
-    if (!deliver) {
-      logger.debug({ key }, 'alert suppressed by cooldown');
-      return;
-    }
-    const payload = {
-      text: `[arbiter] ${key}: ${summary}`,
-      key,
-      summary,
-      details: suppressed > 0 ? { ...details, suppressedAlerts: suppressed } : details,
-      source: 'arbiter-backend',
-      ts: new Date().toISOString(),
-    };
-    fetch(config.alerting.webhookUrl, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(5_000),
-    })
-      .then((res) => {
-        if (!res.ok) logger.error({ key, status: res.status }, 'alert webhook rejected the alert');
+    throttleAlert(key)
+      .then(({ deliver, suppressed }) => {
+        if (!deliver) {
+          logger.debug({ key }, 'alert suppressed by cooldown');
+          return;
+        }
+        const payload = {
+          text: `[arbiter] ${key}: ${summary}`,
+          key,
+          summary,
+          details: suppressed > 0 ? { ...details, suppressedAlerts: suppressed } : details,
+          source: 'arbiter-backend',
+          ts: new Date().toISOString(),
+        };
+        return fetch(config.alerting.webhookUrl, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(5_000),
+        })
+          .then((res) => {
+            if (!res.ok) logger.error({ key, status: res.status }, 'alert webhook rejected the alert');
+          })
+          .catch((err) => logger.error({ err, key }, 'alert webhook delivery failed'));
       })
-      .catch((err) => logger.error({ err, key }, 'alert webhook delivery failed'));
+      .catch((err) => logger.error({ err, key }, 'raiseAlert failed'));
   } catch (err) {
     logger.error({ err, key }, 'raiseAlert failed');
   }
