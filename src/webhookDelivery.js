@@ -115,27 +115,46 @@ function guardedLookup(hostname, options, callback) {
 }
 
 /** One HTTP POST. Resolves with the response status; rejects on network
- * error or timeout. The response body is drained and ignored. */
+ * error or timeout. The response body is never read: as soon as the status
+ * line is known the response is destroyed, so a slow-drip receiver can't
+ * hold the connection open or stream an unbounded body. */
 function postOnce(url, body, headers, timeoutMs) {
   return new Promise((resolve, reject) => {
     const target = new URL(url);
     const lib = target.protocol === 'https:' ? https : http;
+    let settled = false;
+    let timer = null;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      fn(value);
+    };
+    const controller = new AbortController();
     const req = lib.request(
       target,
       {
         method: 'POST',
         headers: { ...headers, 'content-length': Buffer.byteLength(body) },
         lookup: guardedLookup,
-        timeout: timeoutMs,
+        signal: controller.signal,
       },
       (res) => {
-        res.resume();
-        res.on('end', () => resolve(res.statusCode));
-        res.on('error', reject);
+        const status = res.statusCode;
+        // Stop reading immediately: we only care about the status code.
+        res.destroy();
+        finish(resolve, status);
       },
     );
-    req.on('timeout', () => req.destroy(Object.assign(new Error(`timed out after ${timeoutMs}ms`), { code: 'ETIMEDOUT' })));
-    req.on('error', reject);
+    // Overall deadline, not an idle timeout: a receiver that drips one byte
+    // every few seconds still trips this at timeoutMs total.
+    timer = setTimeout(() => {
+      const err = Object.assign(new Error(`timed out after ${timeoutMs}ms`), { code: 'ETIMEDOUT' });
+      controller.abort(err);
+      req.destroy(err);
+      finish(reject, err);
+    }, timeoutMs);
+    req.on('error', (err) => finish(reject, err));
     req.end(body);
   });
 }
@@ -151,17 +170,13 @@ export function backoffDelayMs(retryNumber, baseDelayMs = config.webhooks.retryB
 }
 
 async function recordDelivery(webhookId, patch) {
-  const { outcome, ...rest } = patch;
-  // Counts live in their own keys through store.incr, which is atomic in
-  // both stores — a read-modify-write of one record could otherwise drop an
-  // increment when two deliveries to the same registration finish together
-  // (#736). The last-attempt fields stay a single last-write-wins record.
-  if (outcome === 'delivered') await store.incr(`webhook-delivery:${webhookId}:delivered`);
-  if (outcome === 'failed') await store.incr(`webhook-delivery:${webhookId}:failed`);
   const key = `webhook-delivery:${webhookId}`;
-  const current = (await store.get(key)) || {};
+  const current = (await store.get(key)) || { delivered: 0, failed: 0 };
+  const { outcome, ...rest } = patch;
   const next = { ...current, ...rest };
   if (outcome) next.lastOutcome = outcome;
+  if (outcome === 'delivered') next.delivered = current.delivered + 1;
+  if (outcome === 'failed') next.failed = current.failed + 1;
   await store.set(key, next);
 }
 

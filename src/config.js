@@ -42,6 +42,19 @@ export function normalizedChoice(name, value, fallback, choices) {
 }
 
 /**
+ * Parse an env var as a boolean. Unset/empty falls back; 'true'/'1'/'yes'
+ * (case-insensitive) are true, 'false'/'0'/'no' are false, anything else
+ * falls back rather than throwing.
+ */
+export function bool(value, fallback = false) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const normalized = String(value).trim().toLowerCase();
+  if (['true', '1', 'yes', 'on'].includes(normalized)) return true;
+  if (['false', '0', 'no', 'off'].includes(normalized)) return false;
+  return fallback;
+}
+
+/**
  * Parse an env var as a BigInt, accepting only non-negative integers
  * (`/^\d+$/`). Unset/empty falls back; anything else throws an Error naming
  * the variable, so a malformed value fails at startup with a clear message
@@ -355,6 +368,23 @@ export const config = Object.freeze({
   maxCategoryLength: num(process.env.MAX_CATEGORY_LENGTH, 64),
   maxWorkerIdLength: num(process.env.MAX_WORKER_ID_LENGTH, 128),
 
+  // Worker-facing draft suggestions (oracle.js shouldDraftSuggestion()).
+  // When enabled and an LLM API key is configured, the worker console can
+  // request a suggested draft answer for a dispatched question. Off by
+  // default; tiers lists the question tiers eligible for suggestions.
+  // Env vars: DRAFT_SUGGESTIONS_ENABLED (bool, default false),
+  // DRAFT_SUGGESTIONS_TIERS (comma-separated tier keys, default
+  // 'standard,express,priority').
+  draftSuggestions: Object.freeze({
+    enabled: bool(process.env.DRAFT_SUGGESTIONS_ENABLED, false),
+    tiers: Object.freeze(
+      (process.env.DRAFT_SUGGESTIONS_TIERS || 'standard,express,priority')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  }),
+
   // Profanity/spam screening of worker answers (answerFilter.js).
   answerFilter: Object.freeze({
     enabled: process.env.ANSWER_FILTER_ENABLED === 'true',
@@ -633,12 +663,6 @@ export const config = Object.freeze({
     webhooks: Object.freeze({
       max: positiveInt('WEBHOOKS_RATE_LIMIT_MAX', 20),
       windowMs: positiveInt('WEBHOOKS_RATE_LIMIT_WINDOW_MS', 60_000),
-    }),
-    // #742: unauthenticated on-chain reads spend the same RPC quota as
-    // settlement, so they get their own per-IP bucket.
-    chainRead: Object.freeze({
-      max: positiveInt('CHAIN_READ_RATE_LIMIT_MAX', 30),
-      windowMs: positiveInt('CHAIN_READ_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
     // Code minting/redemption and onboarding. Tight on purpose: each
     // redemption is a durable write, and onboarding builds a transaction

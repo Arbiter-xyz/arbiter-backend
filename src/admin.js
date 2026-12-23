@@ -9,6 +9,7 @@ import { getHorizon } from './sponsor.js';
 import { config } from './config.js';
 import { stroopsToUsdc } from './pricing.js';
 import { getClient } from './reconcile.js';
+import { CLAUDE_MODEL } from './llmProvider.js';
 import { store } from './store.js';
 import { createAccount, unsuspendAccount } from './billing.js';
 import { lookupReferralCode } from './referrals.js';
@@ -437,7 +438,7 @@ export async function generatePostmortem(logs, { from, to, jobId } = {}) {
 
   try {
     const message = await client.messages.create({
-      model: config.anthropic.model,
+      model: CLAUDE_MODEL,
       max_tokens: 2048,
       tools: [REPORT_POSTMORTEM_TOOL],
       tool_choice: { type: 'tool', name: REPORT_POSTMORTEM_TOOL.name },
