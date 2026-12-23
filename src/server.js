@@ -138,7 +138,7 @@ import {
 import { runRecoverySweep, defaultRecoveryDeps, startRecoverySweeper } from './disasterRecovery.js';
 import { startHealthProbes } from './healthProbes.js';
 import { checkContractVersion } from './contractVersionCheck.js';
-import { installCrashHandlers } from './crashHandlers.js';
+import { createChainReadCache } from './chainReadCache.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -199,10 +199,15 @@ app.use(securityHeadersMiddleware());
 // CORS combined with unlimited requests is what makes any-origin request
 // flooding possible in the first place, so this is paired with the rate
 // limiting below, not a substitute for it.
-const exposedHeaders = ['Retry-After', 'X-Request-Id', 'X-Arbiter-Instance-Role'];
+//
+// Browsers hide non-safelisted response headers from cross-origin JS unless
+// they are exposed (#743): Retry-After tells clients when to back off on
+// 429s/503s, X-Request-Id correlates a failed call with server logs, and
+// X-Arbiter-Instance-Role identifies which canary/primary answered.
+const EXPOSED_HEADERS = ['Retry-After', 'X-Request-Id', 'X-Arbiter-Instance-Role'];
 app.use(cors(config.allowedOrigins.includes('*')
-  ? { origin: '*', exposedHeaders }
-  : { origin: config.allowedOrigins, exposedHeaders }));
+  ? { origin: '*', exposedHeaders: EXPOSED_HEADERS }
+  : { origin: config.allowedOrigins, exposedHeaders: EXPOSED_HEADERS }));
 
 // Canary instances (INSTANCE_ROLE=canary) serve only read-only paths; every
 // other request gets a 503 the traffic splitter routes to the primary. A
@@ -1105,11 +1110,15 @@ app.post('/sponsor/withdraw-balance', rateLimited('sponsor', byIp), async (req, 
 // Worker on-chain balances — accrued earnings and staked bond.
 // ---------------------------------------------------------------------
 
+// Short shared cache for public, RPC-backed reads (#742). Keyed by (kind,
+// address) so dashboard polling and scraper bursts reuse one simulation per
+// TTL window instead of spending RPC quota that settlement depends on.
+const cachedChainRead = createChainReadCache();
+
 app.get('/workers/:address/owed', rateLimited('chainRead', byIp), async (req, res) => {
   try {
-    const owedStroops = await cachedChainRead('owed', req.params.address, async () =>
-      (await getOwedOnChain(req.params.address)).toString());
-    res.json({ owedStroops, owed: stroopsToUsdc(BigInt(owedStroops)) });
+    const owedStroops = await cachedChainRead('owed', req.params.address, () => getOwedOnChain(req.params.address));
+    res.json({ owedStroops: owedStroops.toString(), owed: stroopsToUsdc(owedStroops) });
   } catch (err) {
     req.log.error({ err }, 'worker owed lookup failed');
     res.status(500).json({ error: err.message });
@@ -1118,9 +1127,8 @@ app.get('/workers/:address/owed', rateLimited('chainRead', byIp), async (req, re
 
 app.get('/workers/:address/stake', rateLimited('chainRead', byIp), async (req, res) => {
   try {
-    const stakeStroops = await cachedChainRead('stake', req.params.address, async () =>
-      (await getStakeOnChain(req.params.address)).toString());
-    res.json({ stakeStroops, stake: stroopsToUsdc(BigInt(stakeStroops)) });
+    const stakeStroops = await cachedChainRead('stake', req.params.address, () => getStakeOnChain(req.params.address));
+    res.json({ stakeStroops: stakeStroops.toString(), stake: stroopsToUsdc(stakeStroops) });
   } catch (err) {
     req.log.error({ err }, 'worker stake lookup failed');
     res.status(500).json({ error: err.message });

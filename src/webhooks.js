@@ -294,18 +294,24 @@ export async function registerWebhook(owner, rawUrl, { description } = {}) {
 /** An owner's registrations, newest first, without secrets. */
 export async function listWebhooks(owner) {
   const ids = await ownerIds(owner);
-  const [records, deliveries, delivered, failed] = await Promise.all([
-    Promise.all(ids.map((id) => store.get(REG_PREFIX + id))),
-    Promise.all(ids.map((id) => store.get(`webhook-delivery:${id}`))),
-    Promise.all(ids.map((id) => store.get(`webhook-delivery:${id}:delivered`))),
-    Promise.all(ids.map((id) => store.get(`webhook-delivery:${id}:failed`))),
-  ]);
+  const records = await Promise.all(ids.map((id) => store.get(REG_PREFIX + id)));
+  const deliveries = await Promise.all(ids.map((id) => store.get(`webhook-delivery:${id}`)));
+  const delivered = await Promise.all(ids.map((id) => store.get(`webhook-delivery:${id}:delivered`)));
+  const failed = await Promise.all(ids.map((id) => store.get(`webhook-delivery:${id}:failed`)));
   return records
     .map((r, i) => {
       if (!r || r.owner !== owner) return null;
-      const counters = { delivered: Number(delivered[i] || 0), failed: Number(failed[i] || 0) };
-      const last = deliveries[i] ? { ...deliveries[i], ...counters } : null;
-      return publicView(r, last || (counters.delivered || counters.failed ? counters : null));
+      // Counts moved to atomic counter keys in #736; before the first
+      // post-change delivery seeds them, fall back to the count that older
+      // records still carry inline.
+      const last = deliveries[i]
+        ? {
+            ...deliveries[i],
+            delivered: delivered[i] ?? deliveries[i].delivered ?? 0,
+            failed: failed[i] ?? deliveries[i].failed ?? 0,
+          }
+        : null;
+      return publicView(r, last);
     })
     .filter(Boolean);
 }

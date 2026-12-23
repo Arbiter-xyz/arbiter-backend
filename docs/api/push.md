@@ -2,7 +2,7 @@
 
 Web Push lets a worker receive a system notification for a matching question even when the console tab isn't open. It **supplements** SSE dispatch and never replaces it — see `src/push.js` for the rationale. If a worker has an active SSE stream, push is redundant but harmless.
 
-Push delivery requires VAPID settings (see [Configuration](#configuration)), but subscription management does not: subscribe/unsubscribe keep working when they are unset so a worker can register before an operator configures sending. Only `GET /push/vapid-public-key` returns `503` in that case.
+Push is configured entirely through VAPID settings (see [Configuration](#configuration)). When those are unset, push delivery is disabled: `GET /push/vapid-public-key` returns `503`, while subscribe/unsubscribe still succeed — they only store or remove subscriptions and never send anything.
 
 ## Configuration
 
@@ -13,11 +13,17 @@ Push delivery requires VAPID settings (see [Configuration](#configuration)), but
 | `VAPID_SUBJECT` | Contact URI (e.g. `mailto:ops@example.com`) included in the VAPID JWT. |
 | `PUSH_MIN_TIMEOUT_MS` | Minimum quorum window (in milliseconds) for a question to be eligible for push. Defaults to `20000`. |
 
-If `VAPID_PUBLIC_KEY` or `VAPID_PRIVATE_KEY` is unset, notifications cannot be sent: `GET /push/vapid-public-key` returns `503`. Subscribe/unsubscribe still return `200` and store the subscription.
+If `VAPID_PUBLIC_KEY` or `VAPID_PRIVATE_KEY` is unset, push delivery is disabled: only `GET /push/vapid-public-key` returns `503`. Subscribe/unsubscribe are unaffected and keep accepting or removing subscriptions.
 
 ## Authentication
 
-All worker-scoped push routes require a session token for the worker address in the path, supplied as the `token` field in the JSON **request body**. The `Authorization` header is not read by these handlers. A token that is missing, malformed, or not valid for the `:address` in the path is rejected with `401`.
+The push routes on this page require a session token for the worker address in the path, read from the JSON request body's `token` field (these two routes do not read the `Authorization` header). Other worker-scoped routes outside this page accept the same token as a bearer header:
+
+```
+Authorization: Bearer <token>
+```
+
+A token that is missing, malformed, or not valid for the `:address` in the path is rejected with `401`.
 
 ## `GET /push/vapid-public-key`
 
@@ -63,7 +69,7 @@ Registers (or replaces) a push subscription for the worker at `:address`.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `token` | string | yes | Session token for the worker address. in the request body only. |
+| `token` | string | yes | Session token for the worker address. Read from the body only. |
 | `subscription` | object | yes | Standard browser `PushSubscription` JSON (see below). |
 | `categories` | string[] | no | Categories to receive notifications for. Omitted or empty means **all** categories. |
 
@@ -107,7 +113,7 @@ Removes the push subscription for the worker at `:address`.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `token` | string | yes | Session token for the worker address. in the request body only. |
+| `token` | string | yes | Session token for the worker address. Read from the body only. |
 
 ### Response `200`
 

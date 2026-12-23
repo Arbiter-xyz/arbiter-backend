@@ -1,29 +1,44 @@
-import test from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cachedChainRead } from '../src/chainReadCache.js';
-import { store } from '../src/store.js';
+import { createChainReadCache } from '../src/chainReadCache.js';
 
-test('two reads within the TTL make one RPC call (#742)', async () => {
-  const address = `cache-${Date.now()}`;
+test('reuses one on-chain read within the TTL window (#742)', async () => {
   let calls = 0;
-  const read = async () => {
-    calls += 1;
-    return '12345';
-  };
-  assert.equal(await cachedChainRead('owed', address, read), '12345');
-  assert.equal(await cachedChainRead('owed', address, read), '12345');
+  const cache = createChainReadCache({ ttlMs: 5000 });
+  const fn = async () => { calls += 1; return 123n; };
+
+  const a = await cache('owed', 'GTTL_A', fn);
+  const b = await cache('owed', 'GTTL_A', fn);
+
+  assert.equal(a, 123n);
+  assert.equal(b, 123n);
   assert.equal(calls, 1);
-  await store.delete(`chain-read:owed:${address}`);
 });
 
-test('an expired cache entry triggers a fresh read', async () => {
-  const address = `expired-${Date.now()}`;
-  let now = 1_000_000;
+test('separates cache entries by kind and by address', async () => {
   let calls = 0;
-  const read = async () => String(++calls);
-  assert.equal(await cachedChainRead('stake', address, read, () => now), '1');
-  now += 5001;
-  assert.equal(await cachedChainRead('stake', address, read, () => now), '2');
+  const cache = createChainReadCache({ ttlMs: 5000 });
+  const fn = async () => { calls += 1; return BigInt(calls); };
+
+  const owedA = await cache('owed', 'GSEP_A', fn);
+  const stakeA = await cache('stake', 'GSEP_A', fn);
+  const owedB = await cache('owed', 'GSEP_B', fn);
+
+  assert.equal(calls, 3);
+  assert.equal(owedA, 1n);
+  assert.equal(stakeA, 2n);
+  assert.equal(owedB, 3n);
+});
+
+test('re-reads after the TTL expires', async () => {
+  let calls = 0;
+  const cache = createChainReadCache({ ttlMs: 10 });
+  const fn = async () => { calls += 1; return 9n; };
+
+  await cache('owed', 'GEXP_A', fn);
+  await new Promise((r) => setTimeout(r, 25));
+  const again = await cache('owed', 'GEXP_A', fn);
+
+  assert.equal(again, 9n);
   assert.equal(calls, 2);
-  await store.delete(`chain-read:stake:${address}`);
 });
