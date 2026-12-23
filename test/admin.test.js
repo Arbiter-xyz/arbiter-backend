@@ -9,6 +9,7 @@ import { recordPayerQuestion } from '../src/payerIndex.js';
 import { config } from '../src/config.js';
 import * as admin from '../src/admin.js';
 import * as alerting from '../src/alerting.js';
+import * as llmProvider from '../src/llmProvider.js';
 
 function uniqueId(prefix) {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -129,18 +130,14 @@ test('getFeeRevenue sums the platform\'s 20% cut only over settled+resolved jobs
 });
 
 test('checkTreasuryBalance warns and raises one treasury_unreadable alert when the fiat pool cannot be read', async (t) => {
-  const originalMinUsdc = config.alerting.treasuryMinUsdc;
-  const originalFiatPoolAddress = config.billing.fiatPoolAddress;
-  const originalPlatformAddress = config.platformAddress;
+  // config is Object.freeze'd, so instead of mutating config.* we stub the
+  // module-level getters that alerting.checkTreasuryBalance reads from.
+  const fiatPoolAddress = 'GFIATPOOL';
+  const platformAddress = 'GPLATFORM';
 
-  config.alerting.treasuryMinUsdc = 10;
-  config.billing.fiatPoolAddress = 'GFIATPOOL';
-  config.platformAddress = 'GPLATFORM';
-
-  const fiatPoolAddress = config.billing.fiatPoolAddress;
   const getTreasuryStub = mock.method(admin, 'getTreasury', async () => ({
     configured: true,
-    platformAddress: config.platformAddress,
+    platformAddress,
     usdcBalance: 100,
     fiatPool: { address: fiatPoolAddress, error: 'Horizon 503' },
   }));
@@ -151,9 +148,6 @@ test('checkTreasuryBalance warns and raises one treasury_unreadable alert when t
     getTreasuryStub.mock.restore();
     alertStub.mock.restore();
     warnStub.mock.restore();
-    config.alerting.treasuryMinUsdc = originalMinUsdc;
-    config.billing.fiatPoolAddress = originalFiatPoolAddress;
-    config.platformAddress = originalPlatformAddress;
   });
 
   // First call: state change -> one warning + one alert.
@@ -172,4 +166,37 @@ test('checkTreasuryBalance warns and raises one treasury_unreadable alert when t
   await alerting.checkTreasuryBalance();
   assert.equal(unreadableAlerts().length, 1, 'alert should not be re-raised while unreadable');
   assert.equal(unreadableWarnings().length, 1, 'warning should not be repeated while unreadable');
+});
+
+test('generatePostmortem calls the Claude client with a defined model id', async (t) => {
+  const createCalls = [];
+  const fakeClient = {
+    messages: {
+      create: async (params) => {
+        createCalls.push(params);
+        return {
+          content: [{ type: 'tool_use', name: 'report_postmortem', input: { summary: 'stubbed postmortem' } }],
+        };
+      },
+    },
+  };
+
+  const getClientStub = mock.method(llmProvider, 'getClient', () => fakeClient);
+  t.after(() => {
+    getClientStub.mock.restore();
+  });
+
+  const result = await admin.generatePostmortem({
+    questionId: uniqueId('q-postmortem'),
+    question: 'Will it rain tomorrow?',
+    outcome: 'resolved',
+    answers: [],
+  });
+
+  assert.equal(createCalls.length, 1, 'expected exactly one messages.create call');
+  const model = createCalls[0].model;
+  assert.equal(typeof model, 'string');
+  assert.ok(model.length > 0, 'model id passed to messages.create must be defined');
+  assert.equal(model, config.claude.model);
+  assert.notEqual(result, 'Postmortem generation unavailable.');
 });

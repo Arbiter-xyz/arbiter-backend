@@ -68,6 +68,22 @@ export async function getLatestLedgerSequence() {
  * RPC endpoint no longer has the transaction (outside its retention
  * window) or it isn't found, so callers can report "not independently
  * verifiable right now" rather than throwing. */
+/** JSON for an error message that may hold stellar-sdk 17 XDR objects. Those
+ * carry bigint fields (fees, sequence numbers) that plain JSON.stringify
+ * throws on, which would replace the real submit error with "Do not know how
+ * to serialize a BigInt" (#228). Byte arrays are shown as hex. */
+export function describeXdrValue(value) {
+  try {
+    return JSON.stringify(value, (_key, v) => {
+      if (typeof v === 'bigint') return v.toString();
+      if (v instanceof Uint8Array) return Buffer.from(v).toString('hex');
+      return v;
+    });
+  } catch {
+    return String(value);
+  }
+}
+
 export async function getTransactionEnvelope(hash) {
   const tx = await getServer().getTransaction(hash);
   if (!tx || tx.status !== 'SUCCESS' || !tx.envelopeXdr) return null;
@@ -248,7 +264,7 @@ async function runInvokeAsAdmin(method, scValArgs, admin) {
 
         const sendResult = await srv.sendTransaction(prepared);
         if (sendResult.status === 'ERROR') {
-          throw new Error(`submit failed for ${method}: ${JSON.stringify(sendResult.errorResult ?? sendResult)}`);
+          throw new Error(`submit failed for ${method}: ${describeXdrValue(sendResult.errorResult ?? sendResult)}`);
         }
         return { hash: sendResult.hash, srv };
       },
@@ -466,7 +482,7 @@ export async function buildWorkerWithdrawTx(workerAddress, amountStroops, benefi
     ? contract.call('withdraw_to', addressArg(workerAddress), addressArg(beneficiaryAddress), i128Arg(amountStroops))
     : contract.call('withdraw', addressArg(workerAddress), i128Arg(amountStroops));
 
-  const tx = new TransactionBuilder(account, { fee: '1000000', networkPassphrase: config.networkPassphrase })
+  const tx = new TransactionBuilder(account, { fee: config.adminTxFeeStroops, networkPassphrase: config.networkPassphrase })
     .addOperation(op)
     .setTimeout(timeoutSeconds)
     .build();

@@ -82,8 +82,8 @@ test('recordAnchorKyc / getAnchorKyc round trip', async () => {
   const address = uniqueAddress('addr');
   assert.equal(await getAnchorKyc(address), null);
 
-  await recordAnchorKyc(address, { status: 'PENDING', tier: 'basic' });
-  assert.deepEqual((await getAnchorKyc(address)).status, 'PENDING');
+  await recordAnchorKyc(address, { status: 'PROCESSING', tier: 'basic' });
+  assert.deepEqual((await getAnchorKyc(address)).status, 'PROCESSING');
 
   await recordAnchorKyc(address, { status: 'ACCEPTED', tier: 'basic' });
   assert.equal((await getAnchorKyc(address)).status, 'ACCEPTED');

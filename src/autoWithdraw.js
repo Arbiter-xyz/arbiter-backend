@@ -46,6 +46,32 @@ const MAX_TRACKED_WORKERS = 5_000;
 // stretch the sweep past its interval, while still capping in-flight RPCs.
 const SWEEP_CONCURRENCY = 8;
 
+// Every chain/network side effect this module has, behind one object so the
+// money-moving decisions below (when to prepare, when to drop a pending
+// transaction, what to relay) are unit-testable without an RPC node, a
+// relay or a push service. Production code never touches this; tests swap
+// entries via _setAutoWithdrawDepsForTesting().
+const deps = {
+  getOwedOnChain,
+  buildWorkerWithdrawTx,
+  feeBumpWithdraw,
+  feeBumpWithdrawTo,
+  notifyWorker,
+  recordWorkerWithdrawal,
+};
+
+/** Test-only: replaces some of this module's side-effecting dependencies.
+ * Returns a function that restores the previous ones. */
+export function _setAutoWithdrawDepsForTesting(overrides) {
+  const previous = {};
+  for (const [name, fn] of Object.entries(overrides)) {
+    if (!(name in deps)) throw new Error(`unknown auto-withdraw dependency: ${name}`);
+    previous[name] = deps[name];
+    deps[name] = fn;
+  }
+  return () => Object.assign(deps, previous);
+}
+
 export class AutoWithdrawError extends Error {
   constructor(message, status = 400) {
     super(message);
@@ -98,7 +124,13 @@ function presentPending(pending) {
 async function indexWorker(workerAddress) {
   const known = (await store.get(INDEX_KEY)) || [];
   if (known.includes(workerAddress)) return;
-  await store.set(INDEX_KEY, [workerAddress, ...known].slice(0, MAX_TRACKED_WORKERS));
+  if (known.length >= MAX_TRACKED_WORKERS) {
+    throw new AutoWithdrawError(
+      `auto-withdraw worker index is full (${MAX_TRACKED_WORKERS} workers); cannot opt in another worker without evicting an existing one`,
+      409,
+    );
+  }
+  await store.set(INDEX_KEY, [workerAddress, ...known]);
 }
 
 async function unindexWorker(workerAddress) {
@@ -116,18 +148,24 @@ export async function getAutoWithdrawSettings(workerAddress) {
   return { ...presentSettings(settings), pending: presentPending(pending) };
 }
 
-/** Creates or replaces a worker's settings. `enabled: false` keeps the
- * stored threshold (so re-enabling is one flag) but stops all checks and
- * drops any pending transaction. Changing the threshold or beneficiary
- * also drops a pending transaction, since it was prepared under the old
- * terms. */
-export async function setAutoWithdrawSettings(workerAddress, { enabled = true, thresholdStroops, beneficiaryAddress = null } = {}) {
+/** Creates or updates a worker's settings with PUT merge semantics: any
+ * field left `undefined` keeps its stored value. Clearing the beneficiary
+ * requires an explicit `beneficiaryAddress: null`; `enabled` defaults to
+ * the stored value (or `true` when no settings exist yet). `enabled: false`
+ * keeps the stored threshold (so re-enabling is one flag) but stops all
+ * checks and drops any pending transaction. Changing the threshold or
+ * beneficiary also drops a pending transaction, since it was prepared under
+ * the old terms. */
+export async function setAutoWithdrawSettings(workerAddress, { enabled, thresholdStroops, beneficiaryAddress } = {}) {
   if (!StrKey.isValidEd25519PublicKey(workerAddress)) {
     throw new AutoWithdrawError('auto-withdraw needs a real Stellar worker address');
   }
-  if (typeof enabled !== 'boolean') throw new AutoWithdrawError('enabled must be a boolean');
 
   const current = await store.get(SETTINGS_PREFIX + workerAddress);
+
+  const nextEnabled = enabled === undefined ? (current ? current.enabled : true) : enabled;
+  if (typeof nextEnabled !== 'boolean') throw new AutoWithdrawError('enabled must be a boolean');
+
   const threshold =
     thresholdStroops !== undefined && thresholdStroops !== null
       ? parseThreshold(thresholdStroops)
@@ -136,29 +174,34 @@ export async function setAutoWithdrawSettings(workerAddress, { enabled = true, t
         : null;
   if (threshold === null) throw new AutoWithdrawError('thresholdStroops is required');
 
-  if (beneficiaryAddress !== null && beneficiaryAddress !== undefined) {
+  let nextBeneficiary;
+  if (beneficiaryAddress === undefined) {
+    nextBeneficiary = current ? current.beneficiaryAddress || null : null;
+  } else if (beneficiaryAddress === null) {
+    nextBeneficiary = null;
+  } else {
     if (typeof beneficiaryAddress !== 'string' || !isValidBeneficiary(beneficiaryAddress)) {
       throw new AutoWithdrawError('beneficiaryAddress must be a valid Stellar account or contract address');
     }
-    if (beneficiaryAddress === workerAddress) beneficiaryAddress = null;
+    nextBeneficiary = beneficiaryAddress === workerAddress ? null : beneficiaryAddress;
   }
 
   const next = {
-    enabled,
+    enabled: nextEnabled,
     thresholdStroops: threshold.toString(),
-    beneficiaryAddress: beneficiaryAddress || null,
+    beneficiaryAddress: nextBeneficiary,
     updatedAt: Date.now(),
   };
   await store.set(SETTINGS_PREFIX + workerAddress, next);
 
   const termsChanged =
     !current ||
-    !enabled ||
+    !nextEnabled ||
     current.thresholdStroops !== next.thresholdStroops ||
     (current.beneficiaryAddress || null) !== next.beneficiaryAddress;
   if (termsChanged) await store.delete(PENDING_PREFIX + workerAddress);
 
-  if (enabled) await indexWorker(workerAddress);
+  if (nextEnabled) await indexWorker(workerAddress);
   else await unindexWorker(workerAddress);
 
   return presentSettings(next);
@@ -189,14 +232,19 @@ export async function checkAutoWithdraw(workerAddress) {
   if (!locked) return { status: 'busy' };
 
   try {
-    const owed = await getOwedOnChain(workerAddress);
+    const owed = await deps.getOwedOnChain(workerAddress);
     const pending = await store.get(PENDING_PREFIX + workerAddress);
 
     if (pending) {
-      // A manual withdraw since this was prepared means it would now fail
-      // at apply time for insufficient Owed. Drop it and fall through to
+      // Keep it only while it can still apply. Past expiresAt its time
+      // bounds have lapsed, so it can never be submitted — and since the
+      // record itself has no TTL, keeping it would short-circuit every later
+      // check and the worker would never be offered a fresh one (#298). A
+      // manual withdraw since it was prepared means it would fail at apply
+      // time for insufficient Owed. Either way, drop it and fall through to
       // re-evaluate against the current balance.
-      if (owed >= BigInt(pending.amountStroops)) {
+      const expired = Boolean(pending.expiresAt) && Date.now() > pending.expiresAt;
+      if (!expired && owed >= BigInt(pending.amountStroops)) {
         return { status: 'pending', pending: presentPending(pending) };
       }
       await store.delete(PENDING_PREFIX + workerAddress);
@@ -208,7 +256,7 @@ export async function checkAutoWithdraw(workerAddress) {
     }
 
     const ttlMs = config.autoWithdraw.pendingTtlMs;
-    const xdr = await buildWorkerWithdrawTx(workerAddress, owed, settings.beneficiaryAddress, Math.floor(ttlMs / 1000));
+    const xdr = await deps.buildWorkerWithdrawTx(workerAddress, owed, settings.beneficiaryAddress, Math.floor(ttlMs / 1000));
     const now = Date.now();
     const expiresAt = now + ttlMs;
     const record = {
@@ -221,7 +269,7 @@ export async function checkAutoWithdraw(workerAddress) {
     await store.set(PENDING_PREFIX + workerAddress, record);
 
     try {
-      await notifyWorker(workerAddress, {
+      await deps.notifyWorker(workerAddress, {
         type: 'auto_withdraw_ready',
         amountStroops: owed.toString(),
         amount: stroopsToUsdc(owed),
@@ -262,15 +310,15 @@ export async function submitAutoWithdraw(workerAddress, signedXdr) {
   let result;
   try {
     result = pending.beneficiaryAddress
-      ? await feeBumpWithdrawTo(signedXdr, workerAddress, pending.beneficiaryAddress, pending.amountStroops)
-      : await feeBumpWithdraw(signedXdr, workerAddress, pending.amountStroops);
+      ? await deps.feeBumpWithdrawTo(signedXdr, workerAddress, pending.beneficiaryAddress, pending.amountStroops)
+      : await deps.feeBumpWithdraw(signedXdr, workerAddress, pending.amountStroops);
   } catch (err) {
     await store.delete(PENDING_PREFIX + workerAddress);
     throw new AutoWithdrawError(`auto-withdraw relay failed: ${err.message}. A fresh transaction will be prepared on the next check.`);
   }
 
   await store.delete(PENDING_PREFIX + workerAddress);
-  await recordWorkerWithdrawal(workerAddress, {
+  await deps.recordWorkerWithdrawal(workerAddress, {
     amountStroops: pending.amountStroops,
     txHash: result.hash,
     beneficiaryAddress: pending.beneficiaryAddress,
@@ -346,4 +394,10 @@ export function startAutoWithdrawSweep() {
 export function stopAutoWithdrawSweep() {
   if (sweepHandle) clearInterval(sweepHandle);
   sweepHandle = null;
+}
+
+/** Current number of workers in the sweep index, for /metrics. */
+export async function getAutoWithdrawIndexSize() {
+  const workers = (await store.get(INDEX_KEY)) || [];
+  return workers.length;
 }
