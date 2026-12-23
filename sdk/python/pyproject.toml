@@ -18,8 +18,8 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-stellar = ["stellar-sdk>=9"]
-dev = ["pytest>=8", "stellar-sdk>=9"]
+stellar = ["stellar-sdk>=17.0.2"]
+dev = ["pytest>=8", "stellar-sdk>=17.0.2"]
 
 [project.urls]
 Source = "https://github.com/Arbiter-xyz/arbiter-backend/tree/main/sdk/python"
