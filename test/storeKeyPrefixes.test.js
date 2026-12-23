@@ -1,115 +1,102 @@
-'use strict';
+// Static guard for store key prefixes (issue #695).
+//
+// Store keys are plain strings built from per-module constants. Two
+// modules declaring the same literal, or one _PREFIX that is a strict
+// prefix of another module's _PREFIX (so startsWith scans or erasure
+// sweeps match the wrong family), would corrupt data silently. This
+// test reads every src/*.js file as text and rules both out.
+//
+// Allowlist: intentionally empty. The scan of current main finds no
+// duplicate literals and no cross-module _PREFIX collisions (near
+// pairs such as `job-owner:` / `job-webhook-owner:` and `team:` /
+// `team-memberships:` share a stem but neither is a string prefix of
+// the other). If a future collision is deliberate, add it to
+// ALLOWLIST below with a comment saying why it is safe.
 
-const fs = require('fs');
-const path = require('path');
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath, URL } from 'node:url';
 
-const SRC_DIR = path.join(__dirname, '..', 'src');
-
-// Intentional duplicates: none currently. If a duplicate literal is ever
-// required, add it here with a comment explaining why.
-const ALLOWED_DUPLICATES = new Set([
-  // e.g. 'some:prefix', // shared between foo.js and bar.js because ...
+const ALLOWLIST = new Set([
+  // No entries needed on current main; see header comment.
 ]);
 
-// Intentional prefix relationships between different modules' _PREFIX values.
-// Keyed as `${shorter} -> ${longer}`.
-const ALLOWED_PREFIX_PAIRS = new Set([
-  // e.g. 'team: -> team-memberships:', // ...
-]);
-
-const DECL_RE = /const\s+([A-Za-z0-9_]+_(?:PREFIX|KEY))\s*=\s*(['"])([^'"]*)\2/g;
+const SRC_DIR = fileURLToPath(new URL('../src', import.meta.url));
+const DECLARATION = /const\s+([A-Z0-9_]*(?:PREFIX|KEY))\s*=\s*(?:'([^']*)'|"([^"]*)")/g;
 
 function collectDeclarations() {
-  const files = fs
-    .readdirSync(SRC_DIR)
-    .filter((f) => f.endsWith('.js'))
-    .sort();
-
-  const decls = [];
-  for (const file of files) {
-    const text = fs.readFileSync(path.join(SRC_DIR, file), 'utf8');
-    let match;
-    DECL_RE.lastIndex = 0;
-    while ((match = DECL_RE.exec(text)) !== null) {
-      decls.push({
-        file,
-        name: match[1],
-        value: match[3],
-        isPrefix: match[1].endsWith('_PREFIX'),
-      });
+  const declarations = [];
+  for (const file of readdirSync(SRC_DIR).filter((f) => f.endsWith('.js')).sort()) {
+    const text = readFileSync(join(SRC_DIR, file), 'utf8');
+    for (const match of text.matchAll(DECLARATION)) {
+      declarations.push({ file, name: match[1], value: match[2] ?? match[3] });
     }
   }
-  return decls;
+  return declarations;
 }
 
-function formatTable(decls) {
-  return decls
-    .map((d) => `${d.file}\t${d.name}\t${JSON.stringify(d.value)}`)
-    .join('\n');
+function formatTable(declarations) {
+  const lines = declarations.map((d) => `  ${d.file} ${d.name} = '${d.value}'`);
+  return [`store key declarations (${declarations.length}):`, ...lines].join('\n');
 }
 
-describe('store key prefixes', () => {
-  const decls = collectDeclarations();
+test('store key prefixes: no duplicate literals across modules', () => {
+  const declarations = collectDeclarations();
+  // Guard against the extractor silently rotting (renamed src/, new
+  // quote style): a near-empty scan must fail loudly, not pass vacuously.
+  assert.ok(
+    declarations.length >= 20,
+    `expected to find many PREFIX/KEY declarations, found ${declarations.length}\n${formatTable(declarations)}`,
+  );
 
-  test('extracts at least one declaration', () => {
-    expect(decls.length).toBeGreaterThan(0);
-  });
+  const byValue = new Map();
+  for (const d of declarations) {
+    const owners = byValue.get(d.value) ?? [];
+    owners.push(d);
+    byValue.set(d.value, owners);
+  }
 
-  test('no duplicate literals across files', () => {
-    const byValue = new Map();
-    for (const d of decls) {
-      if (!byValue.has(d.value)) byValue.set(d.value, []);
-      byValue.get(d.value).push(d);
+  const violations = [];
+  for (const [value, owners] of byValue) {
+    const files = new Set(owners.map((o) => o.file));
+    if (files.size > 1 && !ALLOWLIST.has(value)) {
+      const where = owners.map((o) => `${o.file}: ${o.name}`).join(', ');
+      violations.push(`duplicate literal '${value}' declared in multiple modules: ${where}`);
     }
+  }
 
-    const duplicates = [];
-    for (const [value, entries] of byValue.entries()) {
-      if (entries.length < 2) continue;
-      if (ALLOWED_DUPLICATES.has(value)) continue;
-      duplicates.push({ value, entries });
-    }
+  assert.deepEqual(
+    violations,
+    [],
+    `colliding store key literals:\n${violations.join('\n')}\n${formatTable(declarations)}`,
+  );
+});
 
-    if (duplicates.length > 0) {
-      const detail = duplicates
-        .map(
-          (dup) =>
-            `Duplicate literal ${JSON.stringify(dup.value)}:\n` +
-            dup.entries.map((e) => `  ${e.file} ${e.name}`).join('\n')
-        )
-        .join('\n');
-      throw new Error(
-        `${detail}\n\nFull declaration table:\n${formatTable(decls)}`
-      );
-    }
-  });
+test('store key prefixes: no _PREFIX is a prefix of another module\'s _PREFIX', () => {
+  const declarations = collectDeclarations();
+  assert.ok(
+    declarations.length >= 20,
+    `expected to find many PREFIX/KEY declarations, found ${declarations.length}\n${formatTable(declarations)}`,
+  );
 
-  test('no _PREFIX is a prefix of a different module\'s _PREFIX', () => {
-    const prefixes = decls.filter((d) => d.isPrefix);
-    const collisions = [];
-
-    for (const a of prefixes) {
-      for (const b of prefixes) {
-        if (a === b) continue;
-        if (a.file === b.file) continue;
-        if (a.value === b.value) continue; // handled by duplicate test
-        if (!b.value.startsWith(a.value)) continue;
-        const pair = `${a.value} -> ${b.value}`;
-        if (ALLOWED_PREFIX_PAIRS.has(pair)) continue;
-        collisions.push({ a, b, pair });
+  const prefixes = declarations.filter((d) => d.name.endsWith('PREFIX'));
+  const violations = [];
+  for (const a of prefixes) {
+    for (const b of prefixes) {
+      if (a.file === b.file || a.value === b.value) continue;
+      if (b.value.startsWith(a.value) && !ALLOWLIST.has(`${a.value} < ${b.value}`)) {
+        violations.push(
+          `${a.file}: ${a.name} '${a.value}' is a prefix of ${b.file}: ${b.name} '${b.value}'`,
+        );
       }
     }
+  }
 
-    if (collisions.length > 0) {
-      const detail = collisions
-        .map(
-          (c) =>
-            `Prefix collision ${JSON.stringify(c.a.value)} (${c.a.file} ${c.a.name}) ` +
-            `is a prefix of ${JSON.stringify(c.b.value)} (${c.b.file} ${c.b.name})`
-        )
-        .join('\n');
-      throw new Error(
-        `${detail}\n\nFull declaration table:\n${formatTable(decls)}`
-      );
-    }
-  });
+  assert.deepEqual(
+    violations,
+    [],
+    `cross-module _PREFIX collisions:\n${violations.join('\n')}\n${formatTable(declarations)}`,
+  );
 });
