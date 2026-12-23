@@ -12,7 +12,7 @@ import { reconcile, groupByNormalizedAnswer } from '../src/reconcile.js';
 import { startFulfillment, getJobStatus, issueChallenge, consensusRuleFromPending } from '../src/oracle.js';
 import { getStashedQuestion, nextQuestionId } from '../src/pendingQuestions.js';
 import { registerWorker, unregisterWorker, submitAnswer } from '../src/dispatch.js';
-import { reportConsensus } from '../src/llmProvider.js';
+import { llmProvider } from '../src/llmProvider.js';
 
 const established = (workerId, answer) => ({ workerId, answer, established: true });
 const fresh = (workerId, answer) => ({ workerId, answer, established: false });
@@ -260,7 +260,7 @@ const sampleSubmissions = [established('w1', 'Paris'), established('w2', 'Paris'
 test('reportConsensus accepts a well-formed tool call', async () => {
   const result = await withMockedClaude(
     { consensus: 'Paris', confidence: 0.9, matching_worker_ids: ['w1', 'w2'] },
-    () => reportConsensus('Capital of France?', sampleSubmissions),
+    () => llmProvider.reportConsensus('Capital of France?', sampleSubmissions),
   );
   assert.equal(result.consensus, 'Paris');
   assert.equal(result.confidence, 0.9);
@@ -271,7 +271,7 @@ test('reportConsensus rejects a string confidence', async () => {
   await assert.rejects(
     withMockedClaude(
       { consensus: 'Paris', confidence: '0.9', matching_worker_ids: ['w1', 'w2'] },
-      () => reportConsensus('Capital of France?', sampleSubmissions),
+      () => llmProvider.reportConsensus('Capital of France?', sampleSubmissions),
     ),
     /confidence/i,
   );
@@ -280,7 +280,7 @@ test('reportConsensus rejects a string confidence', async () => {
 test('reportConsensus clamps a confidence above 1 down to 1', async () => {
   const result = await withMockedClaude(
     { consensus: 'Paris', confidence: 1.5, matching_worker_ids: ['w1', 'w2'] },
-    () => reportConsensus('Capital of France?', sampleSubmissions),
+    () => llmProvider.reportConsensus('Capital of France?', sampleSubmissions),
   );
   assert.equal(result.confidence, 1);
 });
@@ -288,7 +288,7 @@ test('reportConsensus clamps a confidence above 1 down to 1', async () => {
 test('reportConsensus clamps a negative confidence up to 0', async () => {
   const result = await withMockedClaude(
     { consensus: 'Paris', confidence: -0.2, matching_worker_ids: ['w1', 'w2'] },
-    () => reportConsensus('Capital of France?', sampleSubmissions),
+    () => llmProvider.reportConsensus('Capital of France?', sampleSubmissions),
   );
   assert.equal(result.confidence, 0);
 });
@@ -297,7 +297,7 @@ test('reportConsensus rejects a non-finite confidence', async () => {
   await assert.rejects(
     withMockedClaude(
       { consensus: 'Paris', confidence: Number.NaN, matching_worker_ids: ['w1', 'w2'] },
-      () => reportConsensus('Capital of France?', sampleSubmissions),
+      () => llmProvider.reportConsensus('Capital of France?', sampleSubmissions),
     ),
     /confidence/i,
   );
@@ -311,7 +311,7 @@ test('reportConsensus rejects a missing or empty consensus', async () => {
     { consensus: 42, confidence: 0.9, matching_worker_ids: ['w1', 'w2'] },
   ]) {
     await assert.rejects(
-      withMockedClaude(input, () => reportConsensus('Capital of France?', sampleSubmissions)),
+      withMockedClaude(input, () => llmProvider.reportConsensus('Capital of France?', sampleSubmissions)),
       /consensus/i,
       JSON.stringify(input),
     );

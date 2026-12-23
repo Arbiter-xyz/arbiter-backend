@@ -115,27 +115,46 @@ function guardedLookup(hostname, options, callback) {
 }
 
 /** One HTTP POST. Resolves with the response status; rejects on network
- * error or timeout. The response body is drained and ignored. */
+ * error or timeout. The response body is never read: as soon as the status
+ * line is known the response is destroyed, so a slow-drip receiver can't
+ * hold the connection open or stream an unbounded body. */
 function postOnce(url, body, headers, timeoutMs) {
   return new Promise((resolve, reject) => {
     const target = new URL(url);
     const lib = target.protocol === 'https:' ? https : http;
+    let settled = false;
+    let timer = null;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      fn(value);
+    };
+    const controller = new AbortController();
     const req = lib.request(
       target,
       {
         method: 'POST',
         headers: { ...headers, 'content-length': Buffer.byteLength(body) },
         lookup: guardedLookup,
-        timeout: timeoutMs,
+        signal: controller.signal,
       },
       (res) => {
-        res.resume();
-        res.on('end', () => resolve(res.statusCode));
-        res.on('error', reject);
+        const status = res.statusCode;
+        // Stop reading immediately: we only care about the status code.
+        res.destroy();
+        finish(resolve, status);
       },
     );
-    req.on('timeout', () => req.destroy(Object.assign(new Error(`timed out after ${timeoutMs}ms`), { code: 'ETIMEDOUT' })));
-    req.on('error', reject);
+    // Overall deadline, not an idle timeout: a receiver that drips one byte
+    // every few seconds still trips this at timeoutMs total.
+    timer = setTimeout(() => {
+      const err = Object.assign(new Error(`timed out after ${timeoutMs}ms`), { code: 'ETIMEDOUT' });
+      controller.abort(err);
+      req.destroy(err);
+      finish(reject, err);
+    }, timeoutMs);
+    req.on('error', (err) => finish(reject, err));
     req.end(body);
   });
 }

@@ -105,6 +105,13 @@ export function sanitizeRequestId(incoming) {
   return randomUUID();
 }
 
+/** Generate a request ID from the X-Request-Id header or a fresh UUID. */
+export function genReqId(req, res) {
+  const id = sanitizeRequestId(req.headers['x-request-id']);
+  if (res && typeof res.setHeader === 'function') res.setHeader('X-Request-Id', id);
+  return id;
+}
+
 /** Express middleware: assigns (or reuses, from X-Request-Id) a request id,
  * logs one line per request with method/path/status/duration, and exposes
  * a per-request child logger at req.log for handlers to attach further
@@ -112,11 +119,7 @@ export function sanitizeRequestId(incoming) {
  * echoed back on the response as X-Request-Id so clients can correlate. */
 export const httpLogger = pinoHttp({
   logger,
-  genReqId: (req, res) => {
-    const id = sanitizeRequestId(req.headers['x-request-id']);
-    if (res && typeof res.setHeader === 'function') res.setHeader('X-Request-Id', id);
-    return id;
-  },
+  genReqId,
   customLogLevel: (req, res, err) => {
     if (err || res.statusCode >= 500) return 'error';
     if (res.statusCode >= 400) return 'warn';

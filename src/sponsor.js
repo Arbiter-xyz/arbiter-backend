@@ -123,7 +123,7 @@ function expectedHostFunctionBytes(functionName, args) {
   return xdr.HostFunction.hostFunctionTypeInvokeContract(invokeArgs).toXDR('raw');
 }
 
-function assertSingleMatchingInvocation(tx, label, functionName, args) {
+export function assertSingleMatchingInvocation(tx, label, functionName, args) {
   const ops = tx.operations;
   if (!ops || ops.length !== 1) {
     throw new Error(`${label}: expected exactly one operation in the submitted transaction`);
@@ -133,8 +133,10 @@ function assertSingleMatchingInvocation(tx, label, functionName, args) {
     throw new Error(`${label}: expected an invokeHostFunction operation`);
   }
 
-  const actualBytes = op.func.toXDR('raw');
-  const expectedBytes = expectedHostFunctionBytes(functionName, args);
+  // stellar-sdk 17 (#228) returns Uint8Array, not Buffer, from toXDR('raw'),
+  // so there is no .equals(): compare through Buffer.
+  const actualBytes = Buffer.from(op.func.toXDR('raw'));
+  const expectedBytes = Buffer.from(expectedHostFunctionBytes(functionName, args));
   if (!actualBytes.equals(expectedBytes)) {
     throw new Error(`${label}: transaction does not match the expected ${functionName}() call for this contract`);
   }

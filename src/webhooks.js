@@ -296,8 +296,23 @@ export async function listWebhooks(owner) {
   const ids = await ownerIds(owner);
   const records = await Promise.all(ids.map((id) => store.get(REG_PREFIX + id)));
   const deliveries = await Promise.all(ids.map((id) => store.get(`webhook-delivery:${id}`)));
+  const delivered = await Promise.all(ids.map((id) => store.get(`webhook-delivery:${id}:delivered`)));
+  const failed = await Promise.all(ids.map((id) => store.get(`webhook-delivery:${id}:failed`)));
   return records
-    .map((r, i) => (r && r.owner === owner ? publicView(r, deliveries[i]) : null))
+    .map((r, i) => {
+      if (!r || r.owner !== owner) return null;
+      // Counts moved to atomic counter keys in #736; before the first
+      // post-change delivery seeds them, fall back to the count that older
+      // records still carry inline.
+      const last = deliveries[i]
+        ? {
+            ...deliveries[i],
+            delivered: delivered[i] ?? deliveries[i].delivered ?? 0,
+            failed: failed[i] ?? deliveries[i].failed ?? 0,
+          }
+        : null;
+      return publicView(r, last);
+    })
     .filter(Boolean);
 }
 
@@ -310,6 +325,8 @@ export async function deleteWebhook(owner, id) {
 
   await store.delete(REG_PREFIX + id);
   await store.delete(`webhook-delivery:${id}`);
+  await store.delete(`webhook-delivery:${id}:delivered`);
+  await store.delete(`webhook-delivery:${id}:failed`);
   await withOwnerLock(owner, async () => {
     await store.set(OWNER_PREFIX + owner, (await ownerIds(owner)).filter((x) => x !== id));
   });

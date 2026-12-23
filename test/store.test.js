@@ -22,6 +22,7 @@ class FakeRedisClient {
   constructor() {
     this.data = new Map();
     this.hashes = new Map();
+    this.sets = new Map();
   }
   async get(key) {
     return this.data.has(key) ? String(this.data.get(key)) : null;
@@ -60,6 +61,25 @@ class FakeRedisClient {
     if (!hash || !Object.prototype.hasOwnProperty.call(hash, field)) return 0;
     delete hash[field];
     return 1;
+  }
+  async sadd(key, ...members) {
+    const set = this.sets.get(key) || new Set();
+    let added = 0;
+    for (const m of members.flat()) {
+      if (!set.has(String(m))) {
+        set.add(String(m));
+        added += 1;
+      }
+    }
+    this.sets.set(key, set);
+    return added;
+  }
+  async smembers(key) {
+    const set = this.sets.get(key);
+    return set ? [...set] : [];
+  }
+  async pttl(key) {
+    return this.data.has(key) ? -1 : -2;
   }
   async eval(_script, _numKeys, key, amount) {
     const current = Number(this.data.get(key)) || 0;
@@ -192,6 +212,113 @@ test('RedisStore.lpush/lrange/ltrim keep newest-first order and cap the list', a
 test('RedisStore.lrange on a never-written key returns an empty array', async () => {
   const redisStore = new RedisStore(new FakeRedisClient());
   assert.deepEqual(await redisStore.lrange(uniqueKey('list'), 0, -1), []);
+});
+
+test('RedisStore.setNX only succeeds the first time for a given key', async () => {
+  const redisStore = new RedisStore(new FakeRedisClient());
+  const key = uniqueKey('nx');
+  assert.equal(await redisStore.setNX(key, 1), true);
+  assert.equal(await redisStore.setNX(key, 2), false);
+  assert.equal(await redisStore.get(key), 1);
+});
+
+test('sadd/smembers add members idempotently and enumerate them', async () => {
+  const key = uniqueKey('set');
+  assert.equal(await store.sadd(key, 'a'), 1);
+  assert.equal(await store.sadd(key, 'b', 'a'), 1);
+  assert.equal(await store.sadd(key, 'b'), 0);
+  assert.deepEqual((await store.smembers(key)).sort(), ['a', 'b']);
+});
+
+test('smembers on a never-written key returns an empty array', async () => {
+  assert.deepEqual(await store.smembers(uniqueKey('set')), []);
+});
+
+test('RedisStore.sadd/smembers add members idempotently and enumerate them', async () => {
+  const redisStore = new RedisStore(new FakeRedisClient());
+  const key = uniqueKey('set');
+  assert.equal(await redisStore.sadd(key, 'a'), 1);
+  assert.equal(await redisStore.sadd(key, 'b', 'a'), 1);
+  assert.equal(await redisStore.sadd(key, 'b'), 0);
+  assert.deepEqual((await redisStore.smembers(key)).sort(), ['a', 'b']);
+});
+
+test('RedisStore.smembers on a never-written key returns an empty array', async () => {
+  const redisStore = new RedisStore(new FakeRedisClient());
+  assert.deepEqual(await redisStore.smembers(uniqueKey('set')), []);
+});
+
+test('pttl reports -2 for a missing key and -1 for a key without expiry', async () => {
+  assert.equal(await store.pttl(uniqueKey('missing')), -2);
+  const key = uniqueKey('durable');
+  await store.set(key, 'v');
+  assert.equal(await store.pttl(key), -1);
+});
+
+test('RedisStore.pttl reports -2 for a missing key and -1 for a key without expiry', async () => {
+  const redisStore = new RedisStore(new FakeRedisClient());
+  assert.equal(await redisStore.pttl(uniqueKey('missing')), -2);
+  const key = uniqueKey('durable');
+  await redisStore.set(key, 'v');
+  assert.equal(await redisStore.pttl(key), -1);
+});
+
+test('concurrent settlements for different questions keep every credit and earner index entry', async () => {
+  const { recordWorkerCredits, listWorkerCredits, listEarnersForYear } = await import('../src/earnings.js');
+  const year = 2026;
+  const w1 = uniqueKey('w1');
+  const w2 = uniqueKey('w2');
+  await Promise.all([
+    recordWorkerCredits({ worker: w1, year, questionId: '1', amount: 10 }),
+    recordWorkerCredits({ worker: w1, year, questionId: '2', amount: 20 }),
+    recordWorkerCredits({ worker: w2, year, questionId: '3', amount: 30 }),
+  ]);
+  const w1Credits = await listWorkerCredits(w1, year);
+  assert.deepEqual(w1Credits.map((c) => String(c.questionId)).sort(), ['1', '2']);
+  const earners = await listEarnersForYear(year);
+  assert.ok(earners.includes(w1), 'W1 must be in the year earners index');
+  assert.ok(earners.includes(w2), 'w2 must be in the year earners index');
+});
+
+test('re-driving the same question settlement yields exactly one credit', async () => {
+  const { recordWorkerCredits, listWorkerCredits } = await import('../src/earnings.js');
+  const year = 2026;
+  const worker = uniqueKey('w');
+  await Promise.all([
+    recordWorkerCredits({ worker, year, questionId: 'q1', amount: 10 }),
+    recordWorkerCredits({ worker, year, questionId: 'q1', amount: 10 }),
+  ]);
+  const credits = await listWorkerCredits(worker, year);
+  assert.equal(credits.length, 1);
+});
+
+test('RedisStore concurrent settlements for different questions keep every credit and earner index entry', { skip: !REDIS_URL }, async () => {
+  const { recordWorkerCredits, listWorkerCredits, listEarnersForYear } = await import('../src/earnings.js');
+  const year = 2026;
+  const w1 = uniqueKey('w1');
+  const w2 = uniqueKey('w2');
+  await Promise.all([
+    recordWorkerCredits({ worker: w1, year, questionId: '1', amount: 10 }),
+    recordWorkerCredits({ worker: w1, year, questionId: '2', amount: 20 }),
+    recordWorkerCredits({ worker: w2, year, questionId: '3', amount: 30 }),
+  ]);
+  const w1Credits = await listWorkerCredits(w1, year);
+  assert.deepEqual(w1Credits.map((c) => String(c.questionId)).sort(), ['1', '2']);
+  const earners = await listEarnersForYear(year);
+  assert.ok(earners.includes(w1), 'W1 must be in the year earners index');
+  assert.ok(earners.includes(w2), 'w2 must be in the year earners index');
+});
+
+test('RedisStore re-driving the same question settlement yields exactly one credit', { skip: !REDIS_URL }, async () => {
+  const { recordWorkerCredits, listWorkerCredits } = await import('../src/earnings.js');
+  const year = 2026;
+  const worker = uniqueKey('w');
+  await Promise.all([
+    recordWorkerCredits({ worker, year, questionId: 'q1', amount: 10 }),
+    recordWorkerCredits({ worker, year, questionId: 'q1', amount: 10 }),
+  ]);
+  const credits = await listWorkerCredits(worker, year);
+  assert.equal(credits.length, 1);
 });
 
 test('appendAuditLog: 50 concurrent appends produce 50 entries, newest first', async () => {

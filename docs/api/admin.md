@@ -43,27 +43,10 @@ unless otherwise noted.
 
 ## Common query parameters
 
-Most listing routes accept the same pagination parameters:
-
-| Parameter | Type | Default | Clamp | Notes |
-| --- | --- | --- | --- | --- |
-| `limit` | integer | `50` | max `200` | Values `<= 0` or non-numeric fall back to the default. |
-| `offset` | integer | `0` | — | Negative values are treated as `0`. |
-
-`/admin/collusion` uses different bounds: `limit` defaults to `100` and is
-capped at `500`.
-
-Listing responses share the shape:
-
-```json
-{
-  "items": [ /* ... */ ],
-  "limit": 50,
-  "offset": 0
-}
-```
-
-(Some routes return the array directly; the exact shape is noted per route.)
+Pagination is route-specific (see each route). Where `limit`/`offset` are
+supported, handlers clamp `limit` with `Math.min(Number(limit) || <default>, <max>)`
+and use `Number(offset) || 0` (no negative clamp and no `limit`/`offset` echo in
+responses unless noted).
 
 ---
 
@@ -73,10 +56,16 @@ Listing responses share the shape:
 
 - **Auth:** `requireAdmin`
 - **Mutating:** No
-- **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: Transaction[], limit, offset }`
+- **Query:** `limit` (default `50`, max `200`), `offset` (default `0`), and
+  optional filters `payer`, `status`, `outcome`, `from` (inclusive), `to`
+  (exclusive) — times are epoch milliseconds or ISO-8601, on the job's
+  `createdAt`. Invalid filters return `400`.
+- **Response:** `{ total, transactions: Transaction[] }`
 
-Lists recent transactions via `listTransactions({ limit, offset })`.
+Lists recent transactions, newest first, via `listTransactions()`. With the
+Postgres store (`DATABASE_URL`) filters run as one indexed SQL query over every
+live job; with Redis or the in-memory store a filtered request scans the
+bounded job-id index (the most recent 5,000 jobs) in memory.
 
 ---
 
@@ -85,9 +74,32 @@ Lists recent transactions via `listTransactions({ limit, offset })`.
 - **Auth:** `requireAdmin`
 - **Mutating:** No
 - **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: Worker[], limit, offset }`
+- **Response:** `{ workers: Worker[] }`
 
-Lists registered workers.
+Lists registered workers. Pagination via `limit`/`offset` query params (see above).
+
+---
+
+### `GET /admin/workers/:address/risk`
+
+- **Auth:** `requireAdmin` (`503` when no admin token is configured, `401` on a
+  missing/wrong token)
+- **Mutating:** No
+- **Path params:** `address` — worker id (normally a Stellar address)
+- **Response:** `{ workerId, score, level, flagged, confidence, signals,
+  informationalOnly: true, computedAt }`; `404` if the backend has no recorded
+  outcome or session for the worker.
+
+Informational risk score (0–100) for the manual review queue, combining match
+ratio vs consensus, on-chain stake vs `WORKER_MIN_STAKE_STROOPS`, and answers
+per hour in the worker's current SSE session. `level` is `low` / `medium`
+(≥ 40) / `high` (≥ 70) / `insufficient_data`. A signal without a meaningful
+sample (fewer answers than the reputation gate, stake gate disabled, session
+under 10 minutes) is reported with `risk: null` and left out of the score;
+`confidence` is the share of signal weight that was scorable, and a worker is
+only `flagged` when it is `high` **and** `confidence ≥ 0.5`, so a new worker
+cannot be flagged on velocity alone. The score never affects dispatch
+eligibility. Backed by [`src/workerRisk.js`](../../src/workerRisk.js).
 
 ---
 
@@ -96,9 +108,9 @@ Lists registered workers.
 - **Auth:** `requireAdmin`
 - **Mutating:** No
 - **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: Payer[], limit, offset }`
+- **Response:** `{ payers: Payer[] }`
 
-Lists registered payers.
+Lists registered payers. Pagination via `limit`/`offset` query params (see above).
 
 ---
 
@@ -115,10 +127,8 @@ Lists registered payers.
 
 - **Auth:** `requireAdmin`
 - **Mutating:** No
-- **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: FeeRecord[], limit, offset }`
-
-Lists collected fee records.
+- **Query:** none
+- **Response:** Fee revenue object from `getFeeRevenue()`.
 
 ---
 
@@ -126,10 +136,10 @@ Lists collected fee records.
 
 - **Auth:** `requireAdmin`
 - **Mutating:** No
-- **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: Payout[], limit, offset }`
+- **Query:** none
+- **Response:** `{ payouts: Payout[] }` (array form; non-array results are wrapped as `{ payouts: result?.payouts || [] }`)
 
-Lists payout records.
+Lists anchor payout records.
 
 ---
 
@@ -137,10 +147,10 @@ Lists payout records.
 
 - **Auth:** `requireAdmin`
 - **Mutating:** No
-- **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: KycRecord[], limit, offset }`
+- **Query:** none
+- **Response:** `{ customers: KycRecord[] }` (array form; non-array results are wrapped as `{ customers: result?.kyc || result?.customers || [] }`)
 
-Lists KYC submissions.
+Lists anchor KYC records.
 
 ---
 
@@ -148,10 +158,10 @@ Lists KYC submissions.
 
 - **Auth:** `requireAdmin`
 - **Mutating:** No
-- **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: Referral[], limit, offset }`
+- **Query:** none
+- **Response:** `{ referrers: Referral[] }`
 
-Lists referral relationships.
+Lists referrers.
 
 ---
 
@@ -159,10 +169,11 @@ Lists referral relationships.
 
 - **Auth:** `requireAdmin`
 - **Mutating:** No
-- **Query:** `limit` (default `50`, max `200`), `offset` (default `0`)
-- **Response:** `{ items: ReferralEarning[], limit, offset }`
+- **Query:** none
+- **Response:** `{ workers: WorkerReferralEarning[] }`
 
-Lists referral earnings.
+Lists informational referral credit per worker for the payers they brought in.
+Bookkeeping only — nothing here is paid out.
 
 ---
 
@@ -171,7 +182,9 @@ Lists referral earnings.
 - **Auth:** `requireAdmin`
 - **Mutating:** No
 - **Query:** none
-- **Response:** `{ status, lagSeconds, ... }` — read-replica health snapshot.
+- **Response:** Read-replica status object from `getReadReplicaStatus()` (e.g. status/lag fields).
+
+Where admin reads are coming from (replica or primary) and the replica's lag.
 
 ---
 
@@ -179,11 +192,12 @@ Lists referral earnings.
 
 - **Auth:** `requireAdmin`
 - **Mutating:** No
-- **Query:** `limit` (default `100`, max `500`), `offset` (default `0`)
-- **Response:** `{ items: CollusionFlag[], limit, offset }`
+- **Query:** `limit` (default `100`, max `500`); `offset` is not read by this route.
+- **Response:** `{ pairs: CollusionFlag[] }`
 
-Lists collusion flags. Note the different pagination bounds from the other
-listing routes.
+Lists collusion flags. Flags are leads for review, not verdicts. See the
+[collusion review runbook](../runbooks/collusion-review.md) for how to triage
+and clear flagged pairs.
 
 ---
 
@@ -193,7 +207,7 @@ listing routes.
 - **Mutating:** No
 - **Path params:** `workerId` — worker identifier
 - **Query:** none
-- **Response:** `{ workerId, flags: CollusionFlag[], ... }`
+- **Response:** Collusion report object for the worker from `getWorkerCollusionReport()`.
 
 Returns collusion details for a single worker.
 
@@ -204,7 +218,7 @@ Returns collusion details for a single worker.
 - **Auth:** `requireAdmin`
 - **Mutating:** No
 - **Query:** none
-- **Response:** `{ items: MaintenanceWindow[] }`
+- **Response:** `{ windows: MaintenanceWindow[] }`
 
 Lists scheduled maintenance windows. Backed by
 [`src/maintenanceWindows.js`](../../src/maintenanceWindows.js).
@@ -215,8 +229,13 @@ Lists scheduled maintenance windows. Backed by
 
 - **Auth:** `requireAdmin`
 - **Mutating:** **Yes** — creates a maintenance window.
-- **Body:** `{ startsAt, endsAt, reason? }` (ISO-8601 timestamps)
-- **Response:** `{ window: MaintenanceWindow }` (the created window)
+- **Body:** `{ startsAt, endsAt, reason? }` — each timestamp is epoch
+  milliseconds or an ISO-8601 string with an explicit offset
+  (`2026-01-01T09:00:00Z`, `2026-01-01T10:00:00+01:00`) or a date
+  (`2026-01-01`, read as UTC midnight). A date-time without an offset is
+  rejected with `400`, since it would otherwise be read in the server's
+  local timezone.
+- **Response:** `201` with the created `MaintenanceWindow` object (not wrapped).
 
 Schedules a new maintenance window. Backed by
 [`src/maintenanceWindows.js`](../../src/maintenanceWindows.js).
@@ -228,7 +247,7 @@ Schedules a new maintenance window. Backed by
 - **Auth:** `requireAdmin`
 - **Mutating:** **Yes** — removes a maintenance window.
 - **Path params:** `id` — maintenance window identifier
-- **Response:** `{ deleted: true }` on success; `404` if not found.
+- **Response:** `{ ok: true }` on success; `404` with `{ error }` if not found.
 
 ---
 
@@ -236,20 +255,37 @@ Schedules a new maintenance window. Backed by
 
 - **Auth:** `requireAdmin`
 - **Mutating:** **Yes** — clears collusion flags.
-- **Body:** `{ workerId? }` — when omitted, clears all flags.
-- **Response:** `{ cleared: number }`
+- **Body:** `{ workers: [workerA, workerB], note? }` — exactly two worker ids.
+- **Response:** the cleared flag record object (the value returned by `clearPairFlag()`); `404` with `{ error }` if no flag exists for the pair.
+
+Clears a reviewed pair's routing suspension. Only a strictly worse score
+re-suspends afterwards. See the [collusion review runbook](../runbooks/collusion-review.md)
+for the review procedure and decision checklist.
 
 ---
 
 ### `POST /admin/recovery/sweep`
 
 - **Auth:** `requireAdmin`
-- **Mutating:** **Yes**, unless `dryRun=true`.
-- **Query:** `dryRun` — when `true`, reports what *would* be swept without
-  mutating state.
-- **Response:** `{ swept: number, dryRun: boolean, ... }`
+- **Mutating:** **Yes**, unless `dryRun` is truthy.
+- **Query / Body:** `dryRun` — may be supplied as a query parameter or as a
+  JSON body field. Parsing is strict and case-insensitive:
+  - `true`, `1`, `yes` → dry run (reports what *would* be swept without
+    mutating state).
+  - `false`, `0`, `no` → live sweep.
+  - Any other value, or a misspelled key (e.g. `dryrun`), returns
+    `400 Bad Request` without sweeping.
+- **Query / Body:** `confirm` — a live sweep requires the explicit
+  `confirm=live` flag (query or JSON body). If `dryRun` is false/absent and
+  `confirm=live` is not supplied, the route returns `400 Bad Request` without
+  sweeping.
+- **Response:** recovery sweep report object from `runRecoverySweep()` (includes sweep details); `409` if another sweep is already running.
+- **Errors:** `400 Bad Request` for an unrecognised `dryRun` value, a
+  misspelled key, or a live sweep without `confirm=live`.
 
-Runs the recovery sweep. With `dryRun=true` this is effectively read-only.
+Runs the recovery sweep. With a truthy `dryRun` this is effectively read-only.
+Always run the dry run first, then repeat the request with `dryRun=false` and
+`confirm=live` to perform the live sweep.
 
 ---
 
@@ -261,10 +297,10 @@ should not be used in production.
 
 | Method | Path | Mutating | Description |
 | --- | --- | --- | --- |
-| `POST` | `/admin/faults` | **Yes** | Arms a fault (body describes the fault to inject). |
-| `GET` | `/admin/faults` | No | Lists currently armed faults. |
-| `DELETE` | `/admin/faults/:id` | **Yes** | Disarms a single fault by id. |
-| `DELETE` | `/admin/faults` | **Yes** | Disarms all faults. |
+| `GET` | `/admin/faults` | No | Lists currently armed faults (`{ faults: [...] }`). |
+| `POST` | `/admin/faults` | **Yes** | Arms a fault (body describes the fault to inject; returns `201` with `{ fault }`). |
+| `DELETE` | `/admin/faults/:id` | **Yes** | Disarms a single fault by id (`204` if removed, `404` if not found). |
+| `DELETE` | `/admin/faults` | **Yes** | Disarms all faults (`204`). |
 
 All fault-injection routes share the same auth model as the rest of `/admin`
 (`503` when `ADMIN_TOKEN` is unset, `401` unauthorized, `403` forbidden).
@@ -277,3 +313,5 @@ All fault-injection routes share the same auth model as the rest of `/admin`
   token/role/TOTP checks.
 - [`src/maintenanceWindows.js`](../../src/maintenanceWindows.js) — maintenance
   window storage and scheduling.
+- [Collusion review runbook](../runbooks/collusion-review.md) — how operators
+  triage and clear flagged pairs.
