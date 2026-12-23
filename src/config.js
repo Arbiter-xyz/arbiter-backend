@@ -464,6 +464,10 @@ export const config = Object.freeze({
     signerLockWaitMs: num(process.env.SIGNER_LOCK_WAIT_MS, 90_000),
     // On SIGTERM, how long to keep running so in-flight quorums can settle.
     drainTimeoutMs: num(process.env.DRAIN_TIMEOUT_MS, 120_000),
+    // On an unhandled rejection / uncaught exception (#718), the shorter
+    // drain before exit(1). Process state is suspect, so this is a brief
+    // chance for nearly-settled quorums, not a full SIGTERM-style drain.
+    crashDrainTimeoutMs: num(process.env.CRASH_DRAIN_TIMEOUT_MS, 15_000),
   }),
 
   // Cross-instance quorum collection (#160). When more than one backend
@@ -480,11 +484,6 @@ export const config = Object.freeze({
   // shared fake Redis without colliding with a real deployment.
   quorum: Object.freeze({
     channelPrefix: process.env.QUORUM_CHANNEL_PREFIX || 'quorum:answers:',
-    // How long an owning instance waits for a cross-instance answer before
-    // treating the question as orphaned and letting the existing TTL/timeout
-    // path refund it. Bounded by pendingQuestionTtlMs so a dead dispatcher
-    // can never hold a question open longer than the normal pending TTL.
-    answerTimeoutMs: num(process.env.QUORUM_ANSWER_TIMEOUT_MS, 30_000),
   }),
 
   // Comma-separated list of allowed CORS origins, e.g.
@@ -505,8 +504,15 @@ export const config = Object.freeze({
   // or any productionSignals()) so a deployment that forgets LOG_FORMAT
   // still emits parseable logs; 'pretty' everywhere else. An explicit
   // LOG_FORMAT always wins.
-  logFormat: process.env.LOG_FORMAT || (isProductionLike() ? 'json' : 'pretty'),
-  logLevel: process.env.LOG_LEVEL || 'info',
+  logFormat: (process.env.LOG_FORMAT || (isProductionLike() ? 'json' : 'pretty')).toLowerCase(),
+  logLevel: (() => {
+    const raw = (process.env.LOG_LEVEL || 'info').toLowerCase();
+    const allowed = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'];
+    if (!allowed.includes(raw)) {
+      throw new Error(`LOG_LEVEL must be one of ${allowed.join(', ')} (got: ${process.env.LOG_LEVEL})`);
+    }
+    return raw;
+  })(),
 
   // Prometheus scrape endpoint (metrics.js) and the probes behind its gauges
   // (healthProbes.js). METRICS_TOKEN unset = /metrics is open, which is the
@@ -526,20 +532,6 @@ export const config = Object.freeze({
     minAgeLedgers: num(process.env.RECOVERY_MIN_AGE_LEDGERS, 12),
     staleInflightMs: num(process.env.RECOVERY_STALE_INFLIGHT_MS, 30 * 60 * 1000),
     maxRefundsPerSweep: num(process.env.RECOVERY_MAX_REFUNDS_PER_SWEEP, 50),
-  }),
-
-  // Auto-withdraw (autoWithdraw.js): lets a worker opt in to a sweep that
-  // withdraws their Owed balance automatically once it crosses a threshold,
-  // instead of a manual withdraw() every time.
-  autoWithdraw: Object.freeze({
-    // Floor on the threshold a worker can set, so the sweep can't be
-    // configured to fire on dust amounts not worth a network fee.
-    minThresholdStroops: num(process.env.AUTO_WITHDRAW_MIN_THRESHOLD_STROOPS, 10_000_000),
-    // How long a built-but-unsigned withdraw transaction stays valid before
-    // the worker must request a fresh one.
-    pendingTtlMs: num(process.env.AUTO_WITHDRAW_PENDING_TTL_MS, 10 * 60 * 1000),
-    // How often the sweep checks every opted-in worker's Owed balance.
-    sweepIntervalMs: num(process.env.AUTO_WITHDRAW_SWEEP_INTERVAL_MS, 60 * 60 * 1000),
   }),
 
   // Tax reporting (#722). Tax years and monthly buckets are computed in this
@@ -663,4 +655,210 @@ export const config = Object.freeze({
       windowMs: positiveInt('WEBHOOKS_RATE_LIMIT_WINDOW_MS', 60_000),
     }),
     // Code minting/redemption and onboarding. Tight on purpose: each
-    // redemption is
+    // redemption is a durable write, and onboarding builds a transaction
+    // the platform would pay reserves for.
+    referrals: Object.freeze({
+      max: positiveInt('REFERRALS_RATE_LIMIT_MAX', 10),
+      windowMs: positiveInt('REFERRALS_RATE_LIMIT_WINDOW_MS', 60_000),
+    }),
+  }),
+
+  vapid: Object.freeze({
+    publicKey: process.env.VAPID_PUBLIC_KEY || '',
+    privateKey: process.env.VAPID_PRIVATE_KEY || '',
+    subject: process.env.VAPID_SUBJECT || 'mailto:admin@example.com',
+  }),
+
+  // On-call alerting (alerting.js). Unset ALERT_WEBHOOK_URL disables every
+  // alert, same fail-closed-if-unconfigured pattern as vapid above. Payloads
+  // carry a Slack-compatible `text` field, so a Slack incoming webhook or any
+  // generic JSON receiver works unchanged. The treasury monitor only runs
+  // when ALERT_TREASURY_MIN_USDC and/or ALERT_TREASURY_MIN_XLM is set: USDC
+  // covers settlement payouts, XLM covers the fixed fee every admin call and
+  // sponsored fee-bump pays, so both can independently halt settlement.
+  // alertCooldownMs throttles repeated alerts sharing one key (e.g. a burst
+  // of failed refund() calls during an RPC outage) to one per key per window,
+  // with the suppressed count folded into the next alert.
+  alerting: Object.freeze({
+    webhookUrl: process.env.ALERT_WEBHOOK_URL || '',
+    treasuryMinUsdc: num(process.env.ALERT_TREASURY_MIN_USDC, null),
+    treasuryMinXlm: num(process.env.ALERT_TREASURY_MIN_XLM, null),
+    treasuryIntervalMs: num(process.env.ALERT_TREASURY_INTERVAL_MS, 5 * 60 * 1000),
+    alertCooldownMs: num(process.env.ALERT_COOLDOWN_MS, 5 * 60 * 1000),
+  }),
+
+  push: Object.freeze({
+    // Push notifications supplement, never replace, the SSE dispatch
+    // channel — they're for workers who aren't currently connected. A
+    // push round-trip (deliver -> notice -> tap -> app loads) realistically
+    // takes several seconds, so notifying for a very short quorum window
+    // (e.g. the 'express' tier's 12s) would routinely arrive after the
+    // window already closed. Below this threshold, skip push entirely
+    // rather than notify workers for an opportunity they can't act on.
+    minTimeoutForPushMs: num(process.env.PUSH_MIN_TIMEOUT_MS, 20_000),
+  }),
+
+  session: Object.freeze({
+    get secret() {
+      return activeSessionSecret();
+    },
+    get previousSecret() {
+      return previousSessionSecret();
+    },
+    // How long a worker's session (proven once via a signed challenge
+    // transaction) stays valid before they'd need to re-authenticate.
+    ttlMs: num(process.env.WORKER_SESSION_TTL_MS, 12 * 60 * 60 * 1000),
+    // Graceful rotation: the set of secrets currently valid for verifying a
+    // session token (current first, then the prior secret while the grace
+    // window is open). Verification must accept a match from any of these;
+    // signing always uses `secret`. Empty/absent previous secret or a 0
+    // grace window yields a single-element list — identical to today.
+    get secrets() {
+      return sessionSecrets();
+    },
+    // Length of the rotation grace window in ms (0 = disabled).
+    get rotationGraceMs() {
+      return rotationGraceMs();
+    },
+    get rotatedAt() {
+      return rotatedAtMs();
+    },
+  }),
+
+  // Single shared operator secret for the /admin/* console — this codebase
+  // has no user-account system anywhere, so a bearer token is consistent
+  // with everything else here. Multi-operator auth is a real follow-up,
+  // not something to invent ahead of need.
+  // Home domain of the SEP-24/SEP-12 fiat anchor (anchorClient.js). Unset
+  // disables /anchor/* entirely.
+  admin: Object.freeze({
+    token: process.env.ADMIN_TOKEN || '',
+    // Every accepted /admin/* bearer token (#24): ADMIN_TOKENS (comma-
+    // separated, each revocable on its own) plus the legacy single
+    // ADMIN_TOKEN. Empty = the admin console refuses every request.
+    tokens: Object.freeze(
+      [...(process.env.ADMIN_TOKENS || '').split(','), process.env.ADMIN_TOKEN || '']
+        .map((t) => t.trim())
+        .filter(Boolean),
+    ),
+    // #130: admin 2FA. A base32 TOTP secret (RFC 6238), shared across every
+    // admin token holder (same single-operator-set model as the bearer
+    // token above — see this block's own doc comment). Unset = 2FA is not
+    // required, preserving today's behavior for deployments that haven't
+    // provisioned it yet. When set, every /admin/* request must also
+    // present the current 6-digit code via X-Admin-TOTP (adminAuth.js).
+    totpSecret: process.env.ADMIN_TOTP_SECRET || '',
+  }),
+
+  // Settlement webhooks (see webhooks.js for registration/validation and
+  // webhookDelivery.js for signing/retry). Delivery is best-effort and
+  // never on the settlement path; these bound how hard it tries.
+  webhooks: Object.freeze({
+    maxPerOwner: num(process.env.WEBHOOK_MAX_PER_OWNER, 10),
+    // Total delivery attempts per event, including the first one.
+    maxAttempts: num(process.env.WEBHOOK_MAX_ATTEMPTS, 6),
+    // Backoff before retry n is baseDelayMs * 2^(n-1) plus up to 20%
+    // jitter: 5s, 10s, 20s, 40s, 80s by default, about 2.5 minutes in all.
+    retryBaseDelayMs: num(process.env.WEBHOOK_RETRY_BASE_DELAY_MS, 5_000),
+    timeoutMs: num(process.env.WEBHOOK_TIMEOUT_MS, 10_000),
+    // Local development / tests only: also accept http:// URLs and
+    // loopback/private-network targets. Never enable in production, since
+    // it turns webhook registration into an SSRF primitive against the
+    // backend's own network.
+    allowInsecureTargets: process.env.WEBHOOK_ALLOW_INSECURE_TARGETS === 'true',
+    // Optional key (any string; it's hashed to 32 bytes) used to encrypt
+    // signing secrets at rest with AES-256-GCM. Secrets must stay
+    // recoverable, since signing needs the plaintext, so they can't be
+    // hashed like API keys. Without a key they're stored as-is, which is the
+    // same trust level as the store itself.
+    secretEncryptionKey: process.env.WEBHOOK_SECRET_ENCRYPTION_KEY || '',
+    // Immediately-prior encryption key, used only for decryption during a
+    // key rotation: secrets sealed with it still open, and are re-sealed
+    // with secretEncryptionKey on their next write. Empty = no rotation in
+    // progress.
+    previousSecretEncryptionKey: process.env.WEBHOOK_SECRET_ENCRYPTION_KEY_PREVIOUS || '',
+  }),
+
+  // Referral-based worker onboarding (see referrals.js). A worker mints one
+  // code; new workers redeem it once, at onboarding time. The code is
+  // bookkeeping plus a sybil speed bump, not a payout mechanism: there is no
+  // on-chain referral reward, so nothing here moves money.
+  referrals: Object.freeze({
+    // Total redemptions one code allows. Bounds how far a single referrer
+    // can fan out a ring of fresh identities under one code.
+    maxUsesPerCode: num(process.env.REFERRAL_MAX_USES_PER_CODE, 25),
+    // When true, POST /workers/:address/onboard refuses to build a
+    // sponsored-onboarding transaction without a valid referral code.
+    // Off by default so open onboarding keeps working as it does today.
+    requiredForSponsoredOnboarding: process.env.REFERRAL_REQUIRED_FOR_SPONSORED_ONBOARDING === 'true',
+  }),
+
+  // Collusion-detection heuristics (see collusion.js). Every threshold is a
+  // tunable heuristic, not a proof: flags are for operator review and for
+  // denying the reconcile fast path, never for slashing on their own.
+  collusion: Object.freeze({
+    // Co-answered questions a pair needs before agreement-lift is scored at
+    // all; below this, one lucky streak looks exactly like a ring.
+    minSharedQuestions: num(process.env.COLLUSION_MIN_SHARED_QUESTIONS, 5),
+    // Two answers landing within this window of each other count as
+    // "synchronized" for the timing heuristic.
+    syncWindowMs: num(process.env.COLLUSION_SYNC_WINDOW_MS, 1_500),
+    // Pair score at or above which the pair is flagged for review and its
+    // shared quorums lose the reconcile fast path.
+    flagScore: num(process.env.COLLUSION_FLAG_SCORE, 0.6),
+    // Pair score at or above which both workers are also dropped from
+    // routing eligibility (soft, fails open like every other routing gate).
+    suspendScore: num(process.env.COLLUSION_SUSPEND_SCORE, 0.85),
+    // Dedicated HMAC key for worker IP hashing (#278). Deliberately not
+    // config.session.secret: key separation between session signing and
+    // IP pseudonymization.
+    ipHashSecret: COLLUSION_IP_HASH_SECRET,
+  }),
+});
+
+// API version negotiation (#136). Additive, not a rewrite: every existing
+// unversioned route in server.js keeps working unchanged and is treated as
+// implicit v1, so no integrator is forced onto a /v1/ prefix. New or changed
+// routes opt into an explicit version via either a URL-path prefix
+// (/v2/...) or the Accept header (application/vnd.arbiter.v2+json).
+//
+// v1 is the implicit default (no version requested). v2 is the first
+// explicitly negotiated version and is the real worked example for this
+// issue. Requesting a version that isn't in this list must produce a clear
+// 4xx (see negotiateApiVersion below) — never a silent fallback to v1 and
+// never a 500.
+export const API_VERSIONS = Object.freeze(['v1', 'v2']);
+export const DEFAULT_API_VERSION = 'v1';
+
+// Matches Accept: application/vnd.arbiter.v2+json (and the v1 form). Kept
+// permissive about surrounding parameters (q-values, charset) since curl
+// users won't hand-craft a perfect Accept header.
+const ACCEPT_VERSION_RE = /application\/vnd\.arbiter\.(v\d+)\+json/i;
+
+// Resolves the requested API version from a request's URL path and Accept
+// header. Returns { version, explicit } where `explicit` is true only when
+// the caller actually asked for a version (path prefix or Accept header) —
+// unversioned requests resolve to DEFAULT_API_VERSION with explicit:false so
+// callers can keep the legacy behavior byte-for-byte.
+//
+// Throws an Error with a `.status = 400` for an unrecognized version so the
+// route layer can surface a clear 4xx instead of a silent fallback or 500.
+export function negotiateApiVersion({ path = '', accept = '' } = {}) {
+  const pathMatch = /^\/(v\d+)(?:\/|$)/i.exec(path);
+  const acceptMatch = ACCEPT_VERSION_RE.exec(accept || '');
+  const requested = (pathMatch?.[1] || acceptMatch?.[1] || '').toLowerCase();
+
+  if (!requested) return { version: DEFAULT_API_VERSION, explicit: false };
+
+  if (!API_VERSIONS.includes(requested)) {
+    const err = new Error(
+      `unsupported API version '${requested}'; supported versions: ${API_VERSIONS.join(', ')}`,
+    );
+    err.status = 400;
+    err.code = 'unsupported_api_version';
+    err.supportedVersions = API_VERSIONS;
+    throw err;
+  }
+
+  return { version: requested, explicit: true };
+}

@@ -108,16 +108,51 @@ export function createSignerLock({
  * through. Everything else is a 503 with Retry-After, which a traffic
  * splitter can route to the primary and which a client retry will
  * (probabilistically) land on the primary anyway. A no-op on a primary.
+ *
+ * #740: `/metrics` is always allowed regardless of CANARY_READ_PATHS because
+ * the canary runbook's sign-off step requires Prometheus to be able to scrape
+ * it. Paths in `readPaths` may use `:param` or trailing-`*` patterns so that
+ * parameterised read routes (e.g. `/oracle/:jobId`) can be allowed.
  */
 export function createReadOnlyGate({ role, readPaths = [] }) {
-  const allowed = new Set(readPaths);
+  // Convert each path pattern to a regex once at setup time.
+  const matchers = [
+    // /metrics is always allowed on a canary regardless of config.
+    /^\/metrics$/,
+    ...readPaths.map((pattern) => {
+      // Normalise trailing slash: /health/ matches /health and vice-versa.
+      const normalised = pattern.replace(/\/+$/, '');
+      // Trailing * is a prefix wildcard: /oracle/* -> /oracle/anything.
+      if (normalised.endsWith('*')) {
+        const prefix = normalised.slice(0, -1);
+        return new RegExp(`^${escapeRegExp(prefix)}`);
+      }
+      // :param segments match any single path segment.
+      const regexStr = normalised
+        .split('/')
+        .map((seg) => (seg.startsWith(':') ? '[^/]+' : escapeRegExp(seg)))
+        .join('/');
+      return new RegExp(`^${regexStr}\\/?$`);
+    }),
+  ];
+
   return function readOnlyGate(req, res, next) {
     if (role !== 'canary') return next();
-    if ((req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') && allowed.has(req.path)) return next();
+    if (
+      (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') &&
+      matchers.some((re) => re.test(req.path))
+    )
+      return next();
     res.set('Retry-After', '1');
     res.set('X-Arbiter-Instance-Role', 'canary');
-    return res.status(503).json({ error: 'this instance is a read-only canary; retry against the primary' });
+    return res
+      .status(503)
+      .json({ error: 'this instance is a read-only canary; retry against the primary' });
   };
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
@@ -173,6 +208,7 @@ export function deploymentFingerprint({ config, instanceId, storeKind, storeReac
   return {
     role: config.canary?.role ?? 'primary',
     instanceId,
+    deploymentProfile: config.deploymentProfile,
     contractId: config.contractId || null,
     contractIds: (config.contracts || []).map((c) => c.id),
     platformAddress: config.platformAddress || null,

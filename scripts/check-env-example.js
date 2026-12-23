@@ -21,8 +21,9 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PROCESS_ENV_RE = /process\.env(?:\.([A-Z][A-Z0-9_]*)|\[\s*['"`]([A-Z][A-Z0-9_]*)['"`]\s*\])/g;
 const ENV_PARAM_RE = /\benv(?:\.([A-Z][A-Z0-9_]*)|\[\s*['"`]([A-Z][A-Z0-9_]*)['"`]\s*\])/g;
 // config.js's typed helpers that take the variable NAME and read
-// process.env[name] themselves, e.g. bigIntEnv('WORKER_MIN_STAKE_STROOPS').
-const ENV_HELPER_RE = /\bbigIntEnv\(\s*['"`]([A-Z][A-Z0-9_]*)['"`]/g;
+// process.env[name] themselves, e.g. bigIntEnv('WORKER_MIN_STAKE_STROOPS') or
+// positiveInt('ORACLE_RATE_LIMIT_MAX', 20).
+const ENV_HELPER_RE = /\b(?:bigIntEnv|positiveInt)\(\s*['"`]([A-Z][A-Z0-9_]*)['"`]/g;
 const ENTRY_RE = /^(#\s*)?([A-Z][A-Z0-9_]*)=/;
 
 function listJsFiles(dir) {
