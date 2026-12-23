@@ -97,6 +97,14 @@ export function productionSignals(env) {
  *   below 16. The admin bearer token is the only gate on every /admin/*
  *   route (which has no rate limit), so a short or guessable value is a
  *   real risk; a very short one is effectively no gate at all.
+ * - ARBITER_FAULT_INJECTION=true → fatal. It exists only for the alert
+ *   drill against a non-production deployment.
+ * - WEBHOOK_ALLOW_INSECURE_TARGETS=true → fatal. It disables the webhook
+ *   SSRF guard (http:// and loopback/private-network targets are accepted),
+ *   turning webhook registration into an SSRF primitive against the
+ *   backend's own network. It is for local development / tests only and
+ *   has no legitimate production use, so boot is refused rather than
+ *   merely logged.
  */
 export function evaluateSecurityPosture(env) {
   const signals = productionSignals(env);
@@ -149,6 +157,18 @@ export function evaluateSecurityPosture(env) {
     }
   }
 
+  if (env.WEBHOOK_ALLOW_INSECURE_TARGETS === 'true') {
+    findings.push({
+      setting: 'WEBHOOK_ALLOW_INSECURE_TARGETS',
+      severity: 'fatal',
+      message:
+        'WEBHOOK_ALLOW_INSECURE_TARGETS=true disables the webhook SSRF guard: http:// URLs and ' +
+        'loopback/private-network targets are accepted, so webhook registration becomes an SSRF ' +
+        "primitive against this backend's own network (cloud metadata endpoints, Redis, admin " +
+        'sidecars). It is for local development / tests only. Unset it (or set it to "false").',
+    });
+  }
+
   if (env.ARBITER_FAULT_INJECTION === 'true') {
     findings.push({
       setting: 'ARBITER_FAULT_INJECTION',
@@ -190,8 +210,10 @@ export function evaluateSecurityPosture(env) {
 /**
  * Runs the check against `env`, logs every finding through `log`, and
  * returns `false` if any finding is fatal (the caller should then exit
- * non-zero instead of starting the server). No finding is fatal today, so
- * this always returns `true`; the mechanism stays for future checks.
+ * non-zero instead of starting the server). Fatal findings today:
+ * ARBITER_FAULT_INJECTION=true, WEBHOOK_ALLOW_INSECURE_TARGETS=true, and
+ * an ADMIN_TOKEN / ADMIN_TOKENS entry shorter than 16 characters. Every
+ * other finding is `error` severity: logged loudly, boot continues.
  */
 export function enforceSecurityPosture(env, log) {
   const { production, signals, findings } = evaluateSecurityPosture(env);
