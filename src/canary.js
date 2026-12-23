@@ -208,6 +208,7 @@ export function deploymentFingerprint({ config, instanceId, storeKind, storeReac
   return {
     role: config.canary?.role ?? 'primary',
     instanceId,
+    deploymentProfile: config.deploymentProfile,
     contractId: config.contractId || null,
     contractIds: (config.contracts || []).map((c) => c.id),
     platformAddress: config.platformAddress || null,
