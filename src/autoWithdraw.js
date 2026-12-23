@@ -243,8 +243,10 @@ export async function checkAutoWithdraw(workerAddress) {
       // manual withdraw since it was prepared means it would fail at apply
       // time for insufficient Owed. Either way, drop it and fall through to
       // re-evaluate against the current balance.
-      const expired = Boolean(pending.expiresAt) && Date.now() > pending.expiresAt;
-      if (!expired && owed >= BigInt(pending.amountStroops)) {
+      const isExpired = pending.expiresAt && Date.now() > pending.expiresAt;
+      const hasSufficientBalance = owed >= BigInt(pending.amountStroops);
+
+      if (!isExpired && hasSufficientBalance) {
         return { status: 'pending', pending: presentPending(pending) };
       }
       await store.delete(PENDING_PREFIX + workerAddress);
