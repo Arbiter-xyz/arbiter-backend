@@ -82,10 +82,12 @@ canary in the platform's traffic-splitting config. Patterns such as `/oracle/:jo
 supported; a trailing slash is treated the same as no slash. `GET /metrics` is allowed regardless of
 `CANARY_READ_PATHS` so Prometheus can scrape both instances. Route **everything else** to the primary only.
 Anything misrouted to the canary gets a 503 with `Retry-After: 1` and `X-Arbiter-Instance-Role:
-canary` rather than being processed.
+canary` rather than being processed. `CANARY_READ_PATHS` entries are exact paths, one-segment
+`:param` patterns (e.g. `/oracle/:jobId`) or trailing-`*` prefixes, and a trailing slash is ignored.
 
 Watch the canary's error rate and latency on `GET /metrics` against the primary's for as long as
-the change warrants.
+the change warrants. `GET /metrics` is always served on a canary, even though it is not in the
+default `CANARY_READ_PATHS` — the endpoint carries its own `METRICS_TOKEN` gate.
 
 Sign-off: canary error rate and p95 latency are within normal range of the primary's.
 
