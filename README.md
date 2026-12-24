@@ -533,3 +533,6 @@ vulnerabilities per [SECURITY.md](SECURITY.md).
 
 <!-- handsoff-issue-641 -->
 - #641: readPresence runs Redis KEYS plus N sequential GETs on every /health and /stats call
+
+<!-- handsoff-issue-644 -->
+- #644: getFiatPoolBalanceStroops reads a pool:<addr> key nothing ever writes
