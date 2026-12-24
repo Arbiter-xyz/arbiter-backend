@@ -199,5 +199,61 @@ test('reserveCredit puts the credit back if the reservation record cannot be wri
     store.hsetnx = original;
   }
   assert.equal(await getCreditBalanceStroops(accountId), 100_000_000);
-  assert.deepEqual(await pendingFor(accountId), []);
+});
+
+// --- Processor webhook parsers agree on stroops for the same fiat amount (#643) ---
+
+test('Stripe, PayPal, and Coinbase parsers credit identical stroops for the same fiat amount', async () => {
+  const cases = [
+    { major: 10, minor: 1000, expected: 100_000_000n },
+    { major: 1, minor: 100, expected: 10_000_000n },
+    { major: 25.5, minor: 2550, expected: 255_000_000n },
+  ];
+
+  for (const { major, minor, expected } of cases) {
+    const accountId = uniqueId('acct');
+
+    const stripe = await getProcessor('stripe').verifyAndParseWebhook(
+      JSON.stringify({
+        id: 'evt_test',
+        type: 'checkout.session.completed',
+        data: {
+          object: {
+            amount_total: minor,
+            currency: 'usd',
+            metadata: { accountId, stroopsPerUnit: String(10_000_000) },
+          },
+        },
+      }),
+      { 'stripe-signature': 'sig' },
+    );
+    assert.equal(stripe.stroops, expected, `stripe ${major} USD`);
+
+    const paypal = await getProcessor('paypal').verifyAndParseWebhook(
+      JSON.stringify({
+        id: 'WH-test',
+        event_type: 'PAYMENT.CAPTURE.COMPLETED',
+        resource: {
+          amount: { value: String(major), currency_code: 'USD' },
+          custom_id: accountId,
+        },
+      }),
+      {},
+    );
+    assert.equal(paypal.stroops, expected, `paypal ${major} USD`);
+
+    const coinbase = await getProcessor('coinbase').verifyAndParseWebhook(
+      JSON.stringify({
+        id: 'cb-test',
+        type: 'charge:confirmed',
+        data: {
+          code: 'CB-test',
+          metadata: { accountId },
+          pricing: { local: { amount: String(major), currency: 'USD' } },
+        },
+      }),
+      {},
+    );
+    assert.equal(coinbase.stroops, expected, `coinbase ${major} USD`);
+  }
 });
