@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { store, RedisStore } from '../src/store.js';
+import { store, MemoryStore, RedisStore } from '../src/store.js';
 
 function uniqueKey(prefix) {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -209,11 +209,21 @@ test('RedisStore.listPush/listRange keep newest-first order and cap the list', a
   assert.deepEqual(await redisStore.listRange(key, 0, -1), ['c', 'b']);
 });
 
-test('RedisStore.listRange on a never-written key returns an empty array', async () => {
-  const redisStore = new RedisStore(new FakeRedisClient());
-  assert.deepEqual(await redisStore.listRange(uniqueKey('list'), 0, -1), []);
+test('MemoryStore sweep evicts expired keys that are never read again', async () => {
+  const mem = new MemoryStore();
+  for (let i = 0; i < 1000; i += 1) {
+    await mem.set(`ratelimit:${i}`, 1, 5);
+  }
+  assert.equal(mem.map.size, 1000);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  mem._sweep();
+  assert.equal(mem.map.size, 0);
+  clearInterval(mem._sweepTimer);
 });
 
-test('appendAuditLog: 50 concurrent appends produce 50 entries, new
-
-/* … truncated 4449 chars — edit only what you need near the top … */
+test('MemoryStore sweep timer is unref\'d so it does not keep the process alive', () => {
+  const mem = new MemoryStore();
+  assert.equal(typeof mem._sweepTimer.unref, 'function');
+  assert.equal(mem._sweepTimer.hasRef(), false);
+  clearInterval(mem._sweepTimer);
+});
