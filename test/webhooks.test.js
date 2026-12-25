@@ -64,6 +64,23 @@ test('isBlockedAddress covers IPv4, IPv6 and v4-mapped IPv6', () => {
   assert.equal(isBlockedAddress('not-an-ip'), true);
 });
 
+test('isBlockedAddress unwraps IPv4-compatible and 6to4 IPv6 forms to their embedded IPv4', () => {
+  // IPv4-compatible (deprecated `::a.b.c.d`) forms embedding private/loopback addresses.
+  assert.equal(isBlockedAddress('::127.0.0.1'), true);
+  assert.equal(isBlockedAddress('::10.0.0.1'), true);
+  assert.equal(isBlockedAddress('::192.168.1.1'), true);
+  // 6to4 (`2002::/16`) forms whose embedded IPv4 is private/loopback/link-local.
+  assert.equal(isBlockedAddress('2002:7f00:1::'), true);
+  assert.equal(isBlockedAddress('2002:a9fe:a9fe::1'), true);
+  assert.equal(isBlockedAddress('2002:0a00:0001::'), true);
+  // Unaffected: public IPv6, public v4-mapped IPv6.
+  assert.equal(isBlockedAddress('2606:4700:4700::1111'), false);
+  assert.equal(isBlockedAddress('::ffff:8.8.8.8'), false);
+  assert.equal(isBlockedAddress('::ffff:7f00:1'), true);
+  // 6to4 with a public embedded IPv4 stays allowed.
+  assert.equal(isBlockedAddress('2002:0808:0808::'), false);
+});
+
 test('registration returns the signing secret exactly once; listing never exposes it', async () => {
   const o = owner('A');
   const created = await registerWebhook(o, 'https://hooks.example.com/a', { description: 'prod' });

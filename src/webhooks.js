@@ -105,6 +105,31 @@ for (const [net, prefix] of [
   blocked.addSubnet(net, prefix, 'ipv6');
 }
 
+/**
+ * Decodes the IPv4 address embedded in an IPv4-compatible (deprecated
+ * `::a.b.c.d`) or 6to4 (`2002:aabb:ccdd::/16`, where the embedded IPv4 is
+ * `aa.bb.cc.dd`) IPv6 literal. Returns null if `address` is neither form.
+ */
+function embeddedIpv4(address) {
+  // IPv4-compatible: exactly `::a.b.c.d` (not `::ffff:a.b.c.d`, handled
+  // separately, and not a bare `::` or `::1`).
+  const compat = /^::(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
+  if (compat) return compat[1];
+
+  // 6to4: 2002:XXXX:YYYY:: (and any suffix) encodes a.b.c.d in the next
+  // 32 bits after the 2002::/16 prefix, where XXXX = a.b (hex) and
+  // YYYY = c.d (hex).
+  const sixToFour = /^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4}):/i.exec(address);
+  if (sixToFour) {
+    const hi = parseInt(sixToFour[1], 16);
+    const lo = parseInt(sixToFour[2], 16);
+    if (Number.isFinite(hi) && Number.isFinite(lo)) {
+      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    }
+  }
+  return null;
+}
+
 /** True for any address a webhook must never be delivered to. */
 export function isBlockedAddress(address) {
   const family = isIP(address);
@@ -112,6 +137,8 @@ export function isBlockedAddress(address) {
   if (family === 6) {
     const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
     if (mapped) return blocked.check(mapped[1], 'ipv4');
+    const embedded = embeddedIpv4(address);
+    if (embedded) return blocked.check(embedded, 'ipv4');
     return blocked.check(address, 'ipv6');
   }
   return blocked.check(address, 'ipv4');
