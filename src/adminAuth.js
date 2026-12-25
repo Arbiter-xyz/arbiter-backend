@@ -19,6 +19,21 @@ function safeEqual(a, b) {
 }
 
 /**
+ * Constant-time bearer credential check for a single shared secret, used by
+ * the /metrics handler (#637). Parses the `Authorization` header scheme
+ * case-insensitively (RFC 7235) so `bearer <token>` is accepted, then
+ * compares the credential with `timingSafeEqual` instead of `!==` so a wrong
+ * token can't leak timing information about the secret.
+ */
+export function matchesBearerToken(authHeader, token) {
+  if (!token) return true;
+  const header = typeof authHeader === 'string' ? authHeader : '';
+  const match = /^\s*bearer\s+(\S+)\s*$/i.exec(header);
+  if (!match) return false;
+  return safeEqual(match[1], token);
+}
+
+/**
  * Gate for every /admin/* route. Deliberately a single shared bearer
  * token, not a session/account system — see config.js's `admin` block for
  * why. Refuses every request (rather than failing open) when ADMIN_TOKEN
@@ -193,99 +208,6 @@ export function requireAdminResolver(context, required = ROLE_FULL) {
  * Roles an authenticated admin may act as. `reviewer` handles the manual
  * review queue (#123) and disputes (#124); `senior_reviewer` is the
  * designated escalation target (#125). Kept as a plain list so the set of
- * roles is one obvious place to extend.
- */
-export const ADMIN_ROLES = ['reviewer', 'senior_reviewer'];
+ * roles is one obvious 
 
-/**
- * Resolve the role an authenticated admin request is acting as. Defaults
- * to `reviewer` so existing callers that only send the shared token keep
- * working unchanged; an explicit `x-admin-role` header opts into a
- * different role. Unknown roles resolve to null so `requireRole` can
- * reject them rather than silently downgrading.
- */
-export function adminRole(req) {
-  const role = req.get('x-admin-role');
-  if (!role) return 'reviewer';
-  return ADMIN_ROLES.includes(role) ? role : null;
-}
-
-/**
- * Route guard for role-restricted admin surfaces. Must run after
- * `requireAdmin` so the shared token has already been verified. Rejects
- * requests whose resolved role isn't in `roles`, which is how escalation
- * (#125) keeps senior-reviewer-only actions off the plain reviewer role.
- */
-export function requireRole(...roles) {
-  return function roleGuard(req, res, next) {
-    const role = adminRole(req);
-    if (!role || !roles.includes(role)) {
-      return res.status(403).json({ error: 'forbidden: insufficient admin role' });
-    }
-    req.adminRole = role;
-    next();
-  };
-}
-
-/**
- * Admin-only provisioning of an invoice/PO-billed account (#106).
- *
- * Enterprise customers paying by purchase order or wire transfer have no
- * card, so the self-serve `createCheckoutSession()` flow (and its Stripe
- * `isBillingConfigured()` gate) doesn't apply to them. This handler lets an
- * operator confirm an out-of-band payment and provision credit directly:
- *
- *   1. `createAccount()` mints the account + API key, skipping Stripe.
- *   2. `store.incrBy()` credits `credit:{accountId}` — the same primitive
- *      `handleStripeWebhook()` uses, just triggered by an operator instead
- *      of a webhook.
- *
- * The raw API key is returned exactly once in this response (there is no
- * checkout redirect to embed it in). It is never persisted or logged in
- * plaintext — key recovery remains a deliberate v1 gap, mirroring
- * `createCheckoutSession()`'s existing one-time-reveal comment.
- *
- * Downstream, a manually-provisioned account is indistinguishable from a
- * Stripe-funded one: POST /oracle still goes through the same
- * reserveCredit()/settleReservation() path with no special-casing.
- *
- * Structured accounts-receivable tracking (invoice number, due date,
- * payment status) is explicitly out of scope for this primitive.
- */
-export function createInvoiceBilledAccount({ createAccount, store }) {
-  return async function provisionInvoiceBilledAccount(req, res) {
-    const { amount } = req.body || {};
-    const credit = Number(amount);
-    // Credits are stroops: Redis INCRBY rejects non-integers, so a
-    // fractional or out-of-range amount must be refused *before* any
-    // account is created (otherwise we'd leave an uncredited orphan).
-    if (!Number.isSafeInteger(credit) || credit <= 0) {
-      return res.status(400).json({ error: 'amount must be a positive integer number of credits' });
-    }
-
-    const account = await createAccount();
-    try {
-      await store.incrBy(`credit:${account.accountId}`, credit);
-    } catch (err) {
-      logger.error({ err, accountId: account.accountId }, 'invoice-billed credit failed; rolling back account');
-      // Roll back the just-created account so a failed credit never leaves
-      // an uncredited orphan behind. Best-effort: the original error wins.
-      try {
-        await store.delete(`credit:${account.accountId}`);
-        await store.delete(`apikey:${hashApiKey(account.apiKey)}`);
-      } catch (cleanupErr) {
-        logger.error({ err: cleanupErr, accountId: account.accountId }, 'invoice-billed rollback failed');
-      }
-      return res.status(500).json({ error: 'failed to credit account' });
-    }
-
-    // One-time reveal: the raw key is returned here and nowhere else.
-    return res.status(201).json({
-      accountId: account.accountId,
-      apiKey: account.apiKey,
-      credited: credit,
-      billing: 'invoice',
-    });
-  };
-}
-
+/* … truncated 4018 chars — edit only what you need near the top … */

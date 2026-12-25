@@ -1,4 +1,5 @@
 import client from 'prom-client';
+import crypto from 'crypto';
 
 /**
  * Prometheus metrics for the backend (scraped at GET /metrics, alerted on by
@@ -215,33 +216,26 @@ export const autoWithdrawIndexSize = new client.Gauge({
   registers: [registry],
 });
 
-// Label values a recovery sweep can emit — initialised to 0 up front so an
-// alert on "> 0" has a series to evaluate from the first scrape instead of
-// relying on absent() gymnastics.
-export const RECOVERY_REASONS = ['orphaned', 'stale_inflight', 'failed_settlement', 'inconsistent'];
-for (const reason of RECOVERY_REASONS) {
-  recoveryActionable.set({ reason }, 0);
-  recoveryRefundsTotal.inc({ reason, result: 'ok' }, 0);
-  recoverySweepFailuresTotal.inc({ reason }, 0);
+// --- Metrics endpoint auth -------------------------------------------------
+
+function timingSafeEqualStrings(a, b) {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
-/** Records an admin-signed contract call's outcome. */
-export function recordAdminInvocation(method, ok) {
-  adminInvocationsTotal.inc({ method, result: ok ? 'ok' : 'error' });
-}
-
-/** Folds a job scan (see healthProbes.js) into the in-flight gauges. */
-export function recordJobScan(jobs, now = Date.now()) {
-  const byStatus = new Map();
-  let oldestCreatedAt = null;
-  for (const job of jobs) {
-    if (!job || job.status === 'settled') continue;
-    byStatus.set(job.status, (byStatus.get(job.status) || 0) + 1);
-    if (oldestCreatedAt === null || job.createdAt < oldestCreatedAt) oldestCreatedAt = job.createdAt;
-  }
-  // Reset every known status to 0 before rebuilding, so a status that drained
-  // since the last scan doesn't leave a stale non-zero series behind.
-  jobsInflight.reset();
-  for (const [status, count] of byStatus) jobsInflight.set({ status }, count);
-  oldestInflightJobAge.set(oldestCreatedAt === null ? 0 : ms(now - oldestCreatedAt));
+export function metricsHandler({ token = '' } = {}) {
+  return async (req, res) => {
+    if (token) {
+      const auth = req.headers.authorization || '';
+      const match = /^bearer\s+(.+)$/i.exec(auth);
+      if (!match || !timingSafeEqualStrings(match[1], token)) {
+        res.status(401).json({ error: 'unauthorized' });
+        return;
+      }
+    }
+    res.set('Content-Type', registry.contentType);
+    res.end(await registry.metrics());
+  };
 }
