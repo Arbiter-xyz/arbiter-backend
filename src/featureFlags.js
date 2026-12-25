@@ -14,6 +14,8 @@ import { logger } from './logger.js';
  */
 
 const FLAG_PREFIX = 'feature-flag:';
+const INDEX = 'feature-flag-index';
+const defaults = new Map();
 const FLAG_TIMEOUT_MS = 100; // Bounded timeout for flag evaluation
 
 /**
@@ -23,6 +25,7 @@ const FLAG_TIMEOUT_MS = 100; // Bounded timeout for flag evaluation
  * @param {string} description - Human-readable description
  */
 export function defineFlag(name, defaultValue = false, description = '') {
+  defaults.set(name, defaultValue);
   return { name, defaultValue, description };
 }
 
@@ -36,16 +39,19 @@ export function defineFlag(name, defaultValue = false, description = '') {
  * @param {string} correlationId - Log correlation ID for traceability
  * @returns {Promise<boolean>} - Flag value, default if unavailable
  */
-export async function evaluateFlag(flagName, targetKey, rolloutPercentage = 0, correlationId = '') {
+export async function evaluateFlag(flagName, targetKey, rolloutPercentage, correlationId = '') {
   if (!flagName || !targetKey) return false;
 
+  const fallback = defaults.get(flagName) ?? false;
+  let timer;
   try {
     // Bounded timeout: flag evaluation is non-critical, never stalls request paths
     const promise = (async () => {
       const record = await store.get(FLAG_PREFIX + flagName);
-      if (!record || !record.enabled) return record?.default ?? false;
+      if (!record || !record.enabled) return record?.default ?? fallback;
 
       // Deterministic hash-based rollout: same key always gets same treatment
+      rolloutPercentage ??= record.rolloutPercentage;
       const hash = hashKey(targetKey + flagName);
       const rollout = (hash % 100) + 1; // 1-100
       const enabled = rollout <= rolloutPercentage;
@@ -58,13 +64,15 @@ export async function evaluateFlag(flagName, targetKey, rolloutPercentage = 0, c
     })();
 
     const timeoutPromise = new Promise((resolve) => {
-      setTimeout(() => resolve(false), FLAG_TIMEOUT_MS);
+      timer = setTimeout(() => resolve(fallback), FLAG_TIMEOUT_MS);
     });
 
     return await Promise.race([promise, timeoutPromise]);
   } catch (err) {
     logger.warn({ err, flagName, targetKey, correlationId }, 'feature flag evaluation failed, using default');
-    return false;
+    return fallback;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -76,12 +84,13 @@ export async function setFlag(name, { enabled = false, default: defaultValue = f
   if (typeof name !== 'string' || !name.trim()) {
     throw new Error('flag name must be a non-empty string');
   }
-  if (typeof rolloutPercentage !== 'number' || rolloutPercentage < 0 || rolloutPercentage > 100) {
+  if (!Number.isFinite(rolloutPercentage) || rolloutPercentage < 0 || rolloutPercentage > 100) {
     throw new Error('rolloutPercentage must be a number between 0 and 100');
   }
 
   const record = { name, enabled, default: defaultValue, rolloutPercentage, updatedAt: Date.now() };
   await store.set(FLAG_PREFIX + name, record);
+  await store.hsetnx(INDEX, FLAG_PREFIX + name, true);
   return record;
 }
 
@@ -96,9 +105,8 @@ export async function getFlag(name) {
  * List all configured feature flags.
  */
 export async function listFlags(readStore = store) {
-  // Simple implementation: return empty list as flags are sparse
-  // In production with many flags, this would scan a prefix index
-  return [];
+  const keys = Object.keys(await readStore.hgetall(INDEX));
+  return (await Promise.all(keys.map(key => readStore.get(key)))).filter(Boolean);
 }
 
 /**
@@ -106,6 +114,7 @@ export async function listFlags(readStore = store) {
  */
 export async function deleteFlag(name) {
   await store.delete(FLAG_PREFIX + name);
+  await store.hdel(INDEX, FLAG_PREFIX + name);
 }
 
 /**
