@@ -96,6 +96,14 @@ for (const [net, prefix] of [
 for (const [net, prefix] of [
   ['::', 128],
   ['::1', 128],
+  // IPv4-compatible ::a.b.c.d (deprecated, still parsed): the embedded
+  // IPv4 can be loopback/private, and no legitimate webhook receiver
+  // needs this form, so block the whole ::/96 range outright (#635).
+  ['::', 96],
+  // 6to4: 2002:<embedded IPv4>::/48 — same reasoning; on hosts with a
+  // 6to4 relay these route back to the embedded (possibly internal)
+  // IPv4 address (#635).
+  ['2002::', 16],
   ['fc00::', 7],
   ['fe80::', 10],
   ['ff00::', 8],

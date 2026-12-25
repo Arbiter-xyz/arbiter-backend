@@ -62,6 +62,12 @@ test('isBlockedAddress covers IPv4, IPv6 and v4-mapped IPv6', () => {
   assert.equal(isBlockedAddress('127.0.0.1'), true);
   assert.equal(isBlockedAddress('::ffff:10.0.0.1'), true);
   assert.equal(isBlockedAddress('not-an-ip'), true);
+  // #635: IPv4-compatible and 6to4 forms embedding private IPv4s.
+  assert.equal(isBlockedAddress('::127.0.0.1'), true);
+  assert.equal(isBlockedAddress('::7f00:1'), true); // hex form of ::127.0.0.1
+  assert.equal(isBlockedAddress('2002:7f00:1::'), true); // 6to4 of 127.0.0.1
+  assert.equal(isBlockedAddress('2002:a9fe:a9fe::1'), true); // 6to4 of 169.254.169.254
+  assert.equal(isBlockedAddress('2001:4860:4860::8888'), false); // public IPv6 still allowed
 });
 
 test('registration returns the signing secret exactly once; listing never exposes it', async () => {
