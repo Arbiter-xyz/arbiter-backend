@@ -322,13 +322,12 @@ function normalizeCategory(category) {
 /**
  * Validate a category against the configured taxonomy. If taxonomy is empty,
  * any non-empty string is allowed (backward compatible). If configured and
- * the category is not found, downgrade to 'uncategorized' with a warning log.
+ * the category is not found, return null so it can be reported to the worker.
  */
 export async function validateCategory(category) {
   const normalized = normalizeCategory(category);
   if (!(await isValidCategory(normalized))) {
-    logger.warn({ category, normalized }, 'unknown category downgraded to uncategorized');
-    return 'uncategorized';
+    return null;
   }
   return normalized;
 }
@@ -342,12 +341,30 @@ export async function checkConnectionRateLimit(ip) {
   return checkRateLimit(`sse:${rateLimitKey(ip)}`, config.worker.rateLimitMaxConnections, config.worker.rateLimitWindowMs);
 }
 
+const registering = new Map();
+
 export async function registerWorker(workerId, res, categories = []) {
-  const normalized = await Promise.all(categories.map((c) => validateCategory(c)));
+  const declared = [...new Set(categories.map(normalizeCategory))];
+  registering.set(workerId, res);
+  let checked;
+  try {
+    checked = await Promise.all(declared.map(validateCategory));
+    if (registering.get(workerId) !== res) return null;
+  } finally {
+    if (registering.get(workerId) === res) registering.delete(workerId);
+  }
+  const normalized = checked.filter(Boolean);
+  const rejectedCategories = declared.filter((_, i) => !checked[i]);
+  if (res.destroyed || res.writableEnded) return null;
   const connectedAt = Date.now();
   workers.set(workerId, { res, categories: new Set(normalized), connectedAt });
   await writePresence(workerId, normalized);
+  if (workers.get(workerId)?.res !== res) {
+    if (!workers.has(workerId)) await unregisterWorker(workerId);
+    return null;
+  }
   await startWorkerSession(workerId, connectedAt);
+  return { categories: normalized, rejectedCategories };
 }
 
 // Answer-velocity bookkeeping for the admin risk score (#122, see
@@ -429,7 +446,9 @@ export async function refreshPresence(workerId) {
   await writePresence(workerId, [...w.categories]);
 }
 
-export async function unregisterWorker(workerId) {
+export async function unregisterWorker(workerId, res) {
+  if (!res || registering.get(workerId) === res) registering.delete(workerId);
+  if (res && workers.get(workerId)?.res !== res) return;
   workers.delete(workerId);
   const client = store.getClient && store.getClient();
   if (!client) return;
