@@ -865,17 +865,53 @@ async function debitCreditFloored(accountId, stroops) {
  * how stats.js already excludes it from platform-wide numbers.
  */
 /**
+ * Converts a Horizon decimal balance string (e.g. "123.4567890") to
+ * stroops (7 decimals) exactly, via string/BigInt arithmetic — a float
+ * multiply would silently lose stroops on large balances. Returns null
+ * for anything that is not a plain non-negative decimal string.
+ */
+export function usdcBalanceToStroops(balance) {
+  if (typeof balance !== 'string') return null;
+  const match = /^(\d+)(?:\.(\d{1,7}))?$/.exec(balance.trim());
+  if (!match) return null;
+  const whole = BigInt(match[1]) * 10_000_000n;
+  const frac = BigInt((match[2] ?? '').padEnd(7, '0'));
+  return Number(whole + frac);
+}
+
+/**
  * Reads the pooled fiat balance for the /metrics endpoint (issue #162).
  * Returns null when billing isn't configured so the metrics route can skip
- * the gauge entirely rather than reporting a misleading zero. The balance
- * itself is read from the same store key the on-chain pool accounting
- * already maintains; this is a read-only accessor, not a new source of
- * truth.
+ * the gauge entirely rather than reporting a misleading zero.
+ *
+ * The balance is the pool account's on-chain USDC trustline balance, read
+ * from Horizon the same way admin.js's loadUsdcBalances() reads it (#644:
+ * this used to read a `pool:<addr>` store key that no code ever wrote, so
+ * the gauge and the low-balance alert always saw 0). An account that
+ * exists but has no USDC trustline genuinely holds 0 and returns 0; a
+ * Horizon read failure returns null (not 0) so the "alert when unreadable"
+ * path (#517) can tell the two apart. `loadAccount` is injectable for
+ * tests; production resolves it from sponsor.js's getHorizon().
  */
-export async function getFiatPoolBalanceStroops() {
+export async function getFiatPoolBalanceStroops({ loadAccount } = {}) {
   if (!isBillingConfigured()) return null;
-  const balance = await store.get(`pool:${config.billing.fiatPoolAddress}`);
-  return balance || 0;
+  try {
+    let load = loadAccount;
+    if (!load) {
+      const { getHorizon } = await import('./sponsor.js');
+      const horizon = getHorizon();
+      load = (address) => horizon.loadAccount(address);
+    }
+    const account = await load(config.billing.fiatPoolAddress);
+    const usdc = (account?.balances ?? []).find(
+      (b) => b.asset_code === config.usdc.code && b.asset_issuer === config.usdc.issuer,
+    );
+    if (!usdc) return 0;
+    return usdcBalanceToStroops(usdc.balance);
+  } catch (err) {
+    logger.warn({ err }, 'fiat pool balance unreadable from Horizon');
+    return null;
+  }
 }
 
 /**
